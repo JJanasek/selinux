@@ -57,6 +57,7 @@
 #include <sepol/policydb.h>
 
 #include <sepol/policydb/flask_types.h>
+#include <sepol/constants.h>
 #include <sepol/policydb/symtab.h>
 #include <sepol/policydb/avtab.h>
 #include <sepol/policydb/context.h>
@@ -252,15 +253,208 @@ typedef struct class_perm_node {
 	struct class_perm_node *next;
 } class_perm_node_t;
 
+/*
+ * Unprefixed aliases for internal / legacy callers of this header.
+ * Per-macro #ifndef guards keep a pre-existing definition from being
+ * redefined when both this header and an older include path are used
+ * together.
+ */
+/*
+ * Left exactly as they were before the aliases were introduced: these
+ * are function-like macros with no SEPOL_-prefixed counterpart in
+ * sepol/constants.h, so there is nothing for a guard to resolve a
+ * conflict against, and UINT32_C(1) is deliberate - the shift below can
+ * reach bit 31, which is only well defined if the shifted operand is
+ * known to be at least 32 bits wide.
+ */
 #define xperm_test(x, p) (UINT32_C(1) & ((p)[(x) >> 5] >> ((x) & 0x1f)))
 #define xperm_set(x, p) ((p)[(x) >> 5] |= (UINT32_C(1) << ((x) & 0x1f)))
 #define xperm_clear(x, p) ((p)[(x) >> 5] &= ~(UINT32_C(1) << ((x) & 0x1f)))
-#define EXTENDED_PERMS_LEN 8
+
+/*
+ * Like SYM_NUM and OCON_NUM above, EXTENDED_PERMS_LEN is NOT
+ * #ifndef-guarded: it sizes the perms[] array inside
+ * av_extended_perms_t below, so it is part of this header's ABI rather
+ * than a semantic constant. Letting a consumer's pre-existing definition
+ * win would silently give that translation unit a differently sized
+ * struct than the one libsepol was built with - av_extended_perms_t is
+ * allocated in checkpolicy and passed into libsepol, so the result is a
+ * heap overflow with no diagnostic.
+ *
+ * A plain unguarded #define is not enough to catch that: a macro
+ * redefinition is only a warning, and is silent under -w, so a consumer
+ * without -Werror would still build. The explicit #error below is what
+ * actually makes a conflicting value fail the build; the #undef then
+ * lets a consumer who defined the same value a different way (say via
+ * an enum-like expression) through without a spurious warning.
+ */
+#if defined(EXTENDED_PERMS_LEN) && \
+	(EXTENDED_PERMS_LEN != SEPOL_EXTENDED_PERMS_LEN)
+#error "EXTENDED_PERMS_LEN already defined with a conflicting value; it sizes av_extended_perms_t and must match libsepol"
+#endif
+#undef EXTENDED_PERMS_LEN
+#define EXTENDED_PERMS_LEN SEPOL_EXTENDED_PERMS_LEN
+
+#ifndef AVRULE_ALLOWED
+#define AVRULE_ALLOWED SEPOL_AVRULE_ALLOWED
+#endif
+#ifndef AVRULE_AUDITALLOW
+#define AVRULE_AUDITALLOW SEPOL_AVRULE_AUDITALLOW
+#endif
+#ifndef AVRULE_AUDITDENY
+#define AVRULE_AUDITDENY SEPOL_AVRULE_AUDITDENY
+#endif
+#ifndef AVRULE_DONTAUDIT
+#define AVRULE_DONTAUDIT SEPOL_AVRULE_DONTAUDIT
+#endif
+#ifndef AVRULE_NEVERALLOW
+#define AVRULE_NEVERALLOW SEPOL_AVRULE_NEVERALLOW
+#endif
+#ifndef AVRULE_AV
+#define AVRULE_AV SEPOL_AVRULE_AV
+#endif
+#ifndef AVRULE_TRANSITION
+#define AVRULE_TRANSITION SEPOL_AVRULE_TRANSITION
+#endif
+#ifndef AVRULE_MEMBER
+#define AVRULE_MEMBER SEPOL_AVRULE_MEMBER
+#endif
+#ifndef AVRULE_CHANGE
+#define AVRULE_CHANGE SEPOL_AVRULE_CHANGE
+#endif
+#ifndef AVRULE_TYPE
+#define AVRULE_TYPE SEPOL_AVRULE_TYPE
+#endif
+#ifndef AVRULE_XPERMS_ALLOWED
+#define AVRULE_XPERMS_ALLOWED SEPOL_AVRULE_XPERMS_ALLOWED
+#endif
+#ifndef AVRULE_XPERMS_AUDITALLOW
+#define AVRULE_XPERMS_AUDITALLOW SEPOL_AVRULE_XPERMS_AUDITALLOW
+#endif
+#ifndef AVRULE_XPERMS_DONTAUDIT
+#define AVRULE_XPERMS_DONTAUDIT SEPOL_AVRULE_XPERMS_DONTAUDIT
+#endif
+#ifndef AVRULE_XPERMS_NEVERALLOW
+#define AVRULE_XPERMS_NEVERALLOW SEPOL_AVRULE_XPERMS_NEVERALLOW
+#endif
+#ifndef AVRULE_XPERMS
+#define AVRULE_XPERMS SEPOL_AVRULE_XPERMS
+#endif
+#ifndef AVRULE_XPERMS_IOCTLFUNCTION
+#define AVRULE_XPERMS_IOCTLFUNCTION SEPOL_AVRULE_XPERMS_IOCTLFUNCTION
+#endif
+#ifndef AVRULE_XPERMS_IOCTLDRIVER
+#define AVRULE_XPERMS_IOCTLDRIVER SEPOL_AVRULE_XPERMS_IOCTLDRIVER
+#endif
+#ifndef AVRULE_XPERMS_NLMSG
+#define AVRULE_XPERMS_NLMSG SEPOL_AVRULE_XPERMS_NLMSG
+#endif
+
+#ifndef RULE_SELF
+#define RULE_SELF SEPOL_RULE_SELF
+#endif
+#ifndef RULE_NOTSELF
+#define RULE_NOTSELF SEPOL_RULE_NOTSELF
+#endif
+
+#ifndef SYM_COMMONS
+#define SYM_COMMONS SEPOL_SYM_COMMONS
+#endif
+#ifndef SYM_CLASSES
+#define SYM_CLASSES SEPOL_SYM_CLASSES
+#endif
+#ifndef SYM_ROLES
+#define SYM_ROLES SEPOL_SYM_ROLES
+#endif
+#ifndef SYM_TYPES
+#define SYM_TYPES SEPOL_SYM_TYPES
+#endif
+#ifndef SYM_USERS
+#define SYM_USERS SEPOL_SYM_USERS
+#endif
+#ifndef SYM_BOOLS
+#define SYM_BOOLS SEPOL_SYM_BOOLS
+#endif
+#ifndef SYM_LEVELS
+#define SYM_LEVELS SEPOL_SYM_LEVELS
+#endif
+#ifndef SYM_CATS
+#define SYM_CATS SEPOL_SYM_CATS
+#endif
+/*
+ * SYM_NUM is NOT #ifndef-guarded, for the same reason as
+ * EXTENDED_PERMS_LEN below: it sizes symtab[], sym_val_to_name[] and
+ * scope[] inside policydb_t and avrule_decl_t, so it is part of this
+ * header's ABI rather than a semantic constant. policydb_t is not only
+ * reached through an opaque pointer - checkpolicy and the dispol/dismod
+ * tools instantiate it by value and pass its address into libsepol - so
+ * letting a caller's pre-existing definition win would give that
+ * translation unit a differently sized struct than the library was built
+ * with, and every libsepol access past the caller's shorter array would
+ * run off the end with no diagnostic. See EXTENDED_PERMS_LEN below for
+ * why this needs an explicit #error rather than just an unguarded
+ * #define.
+ */
+#if defined(SYM_NUM) && (SYM_NUM != SEPOL_SYM_NUM)
+#error "SYM_NUM already defined with a conflicting value; it sizes policydb_t and must match libsepol"
+#endif
+#undef SYM_NUM
+#define SYM_NUM SEPOL_SYM_NUM
+
+#ifndef OCON_ISID
+#define OCON_ISID SEPOL_OCON_ISID
+#endif
+#ifndef OCON_FS
+#define OCON_FS SEPOL_OCON_FS
+#endif
+#ifndef OCON_PORT
+#define OCON_PORT SEPOL_OCON_PORT
+#endif
+#ifndef OCON_NETIF
+#define OCON_NETIF SEPOL_OCON_NETIF
+#endif
+#ifndef OCON_NODE
+#define OCON_NODE SEPOL_OCON_NODE
+#endif
+#ifndef OCON_FSUSE
+#define OCON_FSUSE SEPOL_OCON_FSUSE
+#endif
+#ifndef OCON_NODE6
+#define OCON_NODE6 SEPOL_OCON_NODE6
+#endif
+#ifndef OCON_IBPKEY
+#define OCON_IBPKEY SEPOL_OCON_IBPKEY
+#endif
+#ifndef OCON_IBENDPORT
+#define OCON_IBENDPORT SEPOL_OCON_IBENDPORT
+#endif
+#ifndef OCON_XEN_ISID
+#define OCON_XEN_ISID SEPOL_OCON_XEN_ISID
+#endif
+#ifndef OCON_XEN_PIRQ
+#define OCON_XEN_PIRQ SEPOL_OCON_XEN_PIRQ
+#endif
+#ifndef OCON_XEN_IOPORT
+#define OCON_XEN_IOPORT SEPOL_OCON_XEN_IOPORT
+#endif
+#ifndef OCON_XEN_IOMEM
+#define OCON_XEN_IOMEM SEPOL_OCON_XEN_IOMEM
+#endif
+#ifndef OCON_XEN_PCIDEVICE
+#define OCON_XEN_PCIDEVICE SEPOL_OCON_XEN_PCIDEVICE
+#endif
+#ifndef OCON_XEN_DEVICETREE
+#define OCON_XEN_DEVICETREE SEPOL_OCON_XEN_DEVICETREE
+#endif
+/* Guarded by #error rather than #ifndef for the same ABI reason as
+ * SYM_NUM: it sizes policydb_t.ocontexts[]. */
+#if defined(OCON_NUM) && (OCON_NUM != SEPOL_OCON_NUM)
+#error "OCON_NUM already defined with a conflicting value; it sizes policydb_t and must match libsepol"
+#endif
+#undef OCON_NUM
+#define OCON_NUM SEPOL_OCON_NUM
 
 typedef struct av_extended_perms {
-#define AVRULE_XPERMS_IOCTLFUNCTION 0x01
-#define AVRULE_XPERMS_IOCTLDRIVER 0x02
-#define AVRULE_XPERMS_NLMSG 0x03
 	uint8_t specified;
 	uint8_t driver;
 	/* 256 bits of permissions */
@@ -268,30 +462,8 @@ typedef struct av_extended_perms {
 } av_extended_perms_t;
 
 typedef struct avrule {
-/* these typedefs are almost exactly the same as those in avtab.h - they are
- * here because of the need to include neverallow and dontaudit messages */
-#define AVRULE_ALLOWED AVTAB_ALLOWED
-#define AVRULE_AUDITALLOW AVTAB_AUDITALLOW
-#define AVRULE_AUDITDENY AVTAB_AUDITDENY
-#define AVRULE_DONTAUDIT 0x0008
-#define AVRULE_NEVERALLOW AVTAB_NEVERALLOW
-#define AVRULE_AV                                                \
-	(AVRULE_ALLOWED | AVRULE_AUDITALLOW | AVRULE_AUDITDENY | \
-	 AVRULE_DONTAUDIT | AVRULE_NEVERALLOW)
-#define AVRULE_TRANSITION AVTAB_TRANSITION
-#define AVRULE_MEMBER AVTAB_MEMBER
-#define AVRULE_CHANGE AVTAB_CHANGE
-#define AVRULE_TYPE (AVRULE_TRANSITION | AVRULE_MEMBER | AVRULE_CHANGE)
-#define AVRULE_XPERMS_ALLOWED AVTAB_XPERMS_ALLOWED
-#define AVRULE_XPERMS_AUDITALLOW AVTAB_XPERMS_AUDITALLOW
-#define AVRULE_XPERMS_DONTAUDIT AVTAB_XPERMS_DONTAUDIT
-#define AVRULE_XPERMS_NEVERALLOW AVTAB_XPERMS_NEVERALLOW
-#define AVRULE_XPERMS                                       \
-	(AVRULE_XPERMS_ALLOWED | AVRULE_XPERMS_AUDITALLOW | \
-	 AVRULE_XPERMS_DONTAUDIT | AVRULE_XPERMS_NEVERALLOW)
+	/* specified: AVRULE_* (same bits as AVTAB_*); flags: RULE_* */
 	uint32_t specified;
-#define RULE_SELF (1U << 0)
-#define RULE_NOTSELF (1U << 1)
 	uint32_t flags;
 	type_set_t stypes;
 	type_set_t ttypes;
@@ -394,39 +566,6 @@ typedef struct genfs {
 	struct ocontext *head;
 	struct genfs *next;
 } genfs_t;
-
-/* symbol table array indices */
-#define SYM_COMMONS 0
-#define SYM_CLASSES 1
-#define SYM_ROLES 2
-#define SYM_TYPES 3
-#define SYM_USERS 4
-#define SYM_BOOLS 5
-#define SYM_LEVELS 6
-#define SYM_CATS 7
-#define SYM_NUM 8
-
-/* object context array indices */
-#define OCON_ISID 0 /* initial SIDs */
-#define OCON_FS 1 /* unlabeled file systems */
-#define OCON_PORT 2 /* TCP and UDP port numbers */
-#define OCON_NETIF 3 /* network interfaces */
-#define OCON_NODE 4 /* nodes */
-#define OCON_FSUSE 5 /* fs_use */
-#define OCON_NODE6 6 /* IPv6 nodes */
-#define OCON_IBPKEY 7 /* Infiniband PKEY */
-#define OCON_IBENDPORT 8 /* Infiniband End Port */
-
-/* object context array indices for Xen */
-#define OCON_XEN_ISID 0 /* initial SIDs */
-#define OCON_XEN_PIRQ 1 /* physical irqs */
-#define OCON_XEN_IOPORT 2 /* io ports */
-#define OCON_XEN_IOMEM 3 /* io memory */
-#define OCON_XEN_PCIDEVICE 4 /* pci devices */
-#define OCON_XEN_DEVICETREE 5 /* device tree node */
-
-/* OCON_NUM needs to be the largest index in any platform's ocontext array */
-#define OCON_NUM 9
 
 /* section: module information */
 
@@ -623,7 +762,7 @@ typedef struct policydb {
 	sepol_access_vector_t process_trans;
 	sepol_access_vector_t process_trans_dyntrans;
 
-	/* avrules whose line markes will be printed. Defaults to neverallow and
+	/* avrules whose line markers will be printed. Defaults to neverallow and
 	   neverallowxperm */
 	uint32_t line_marker_avrules;
 

@@ -1,6 +1,7 @@
 #include <stdlib.h>
 
 #include "debug.h"
+#include <sepol/policydb.h>
 #include <sepol/policydb/policydb.h>
 #include "policydb_internal.h"
 
@@ -130,6 +131,11 @@ int sepol_policydb_set_vers(sepol_policydb_t *sp, unsigned int vers)
 	return 0;
 }
 
+unsigned int sepol_policydb_get_vers(const sepol_policydb_t *sp)
+{
+	return sp ? sp->p.policyvers : 0;
+}
+
 int sepol_policydb_set_handle_unknown(sepol_policydb_t *sp,
 				      unsigned int handle_unknown)
 {
@@ -148,6 +154,11 @@ int sepol_policydb_set_handle_unknown(sepol_policydb_t *sp,
 	return 0;
 }
 
+unsigned int sepol_policydb_get_handle_unknown(const sepol_policydb_t *sp)
+{
+	return sp ? sp->p.handle_unknown : 0;
+}
+
 int sepol_policydb_set_target_platform(sepol_policydb_t *sp,
 				       int target_platform)
 {
@@ -163,6 +174,11 @@ int sepol_policydb_set_target_platform(sepol_policydb_t *sp,
 
 	p->target_platform = target_platform;
 	return 0;
+}
+
+int sepol_policydb_get_target_platform(const sepol_policydb_t *sp)
+{
+	return sp ? sp->p.target_platform : SEPOL_TARGET_SELINUX;
 }
 
 int sepol_policydb_optimize(sepol_policydb_t *p)
@@ -194,6 +210,8 @@ int sepol_policydb_to_image(sepol_handle_t *handle, sepol_policydb_t *p,
 
 int sepol_policydb_mls_enabled(const sepol_policydb_t *p)
 {
+	if (!p)
+		return 0;
 	return p->p.mls;
 }
 
@@ -204,6 +222,8 @@ int sepol_policydb_mls_enabled(const sepol_policydb_t *p)
 #define PACKET_CLASS_NAME "packet"
 int sepol_policydb_compat_net(const sepol_policydb_t *p)
 {
+	if (!p)
+		return 0;
 	return (hashtab_search(p->p.p_classes.table, PACKET_CLASS_NAME) ==
 		NULL);
 }
