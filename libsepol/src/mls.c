@@ -39,13 +39,50 @@
 #include "private.h"
 #include "mls.h"
 
+/*
+ * True if the level names a sensitivity and categories this policydb defines
+ * and has a name index for. mls_compute_context_len() and
+ * mls_sid_to_context() index the name arrays with these values unchecked.
+ */
+static int mls_level_in_policy(const policydb_t *policydb,
+			       const mls_level_t *level)
+{
+	ebitmap_node_t *node;
+	unsigned int bit;
+
+	if (!policydb->p_sens_val_to_name || level->sens < 1 ||
+	    level->sens > policydb->p_levels.nprim)
+		return 0;
+
+	ebitmap_for_each_positive_bit(&level->cat, node, bit) {
+		if (!policydb->p_cat_val_to_name ||
+		    bit >= policydb->p_cats.nprim)
+			return 0;
+	}
+	return 1;
+}
+
+int mls_context_in_policy(const policydb_t *policydb,
+			  const context_struct_t *context)
+{
+	return mls_level_in_policy(policydb, &context->range.level[0]) &&
+	       mls_level_in_policy(policydb, &context->range.level[1]);
+}
+
 int mls_to_string(sepol_handle_t *handle, const policydb_t *policydb,
 		  const context_struct_t *mls, char **str)
 {
 	char *ptr = NULL, *ptr2 = NULL;
+	int len;
+
+	if (policydb->mls && !mls_context_in_policy(policydb, mls)) {
+		ERR(handle,
+		    "MLS level or categories are not defined in this policy");
+		return STATUS_ERR;
+	}
 
 	/* Temporary buffer - length + NULL terminator */
-	int len = mls_compute_context_len(policydb, mls) + 1;
+	len = mls_compute_context_len(policydb, mls) + 1;
 
 	ptr = (char *)malloc(len);
 	if (ptr == NULL)
