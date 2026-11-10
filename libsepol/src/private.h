@@ -123,9 +123,13 @@ extern int str_read(char **strp, struct policy_file *fp, size_t len);
  * only the user ones, and a failed read can leave some missing. Checking
  * a value against nprim is not enough to make indexing them safe.
  *
- * policydb_sym_unindexed() tells whether the arrays of a symbol kind are
- * missing; it checks every array of the kind. Code that needs another
- * kind's names (a user's roles) checks that kind where it uses it.
+ * The public API reports a symbol kind whose arrays are missing as
+ * empty: *_count() 0, *_exists() "not present", *_iter_create() an empty
+ * iterator, *_query() and *_query_by_value() NULL with success, and
+ * *_value_to_name() an error. policydb_sym_unindexed() is the one test
+ * for this; it checks every array of the kind, so all functions for one
+ * kind agree. Code that needs another kind's names (a user's roles, a
+ * role's types) checks that kind where it uses it.
  */
 static inline int policydb_sym_unindexed(const policydb_t *p, unsigned int sym)
 {
@@ -148,6 +152,33 @@ static inline int policydb_sym_unindexed(const policydb_t *p, unsigned int sym)
 		return 0;
 	}
 }
+
+/* Generate a sepol_*_value_to_name() for symbol kind `sym`. */
+#define DEFINE_VALUE_TO_NAME(fn, desc, sym)                              \
+	int fn(sepol_handle_t *handle, const sepol_policydb_t *p,        \
+	       uint32_t value, const char **name)                        \
+	{                                                                \
+		if (!name)                                               \
+			return STATUS_ERR;                               \
+		*name = NULL;                                            \
+		if (!p)                                                  \
+			return STATUS_ERR;                               \
+		if (value < 1 || value > p->p.symtab[sym].nprim) {       \
+			ERR(handle, "invalid " desc " value %u", value); \
+			return STATUS_ERR;                               \
+		}                                                        \
+		if (policydb_sym_unindexed(&p->p, sym)) {                \
+			ERR(handle,                                      \
+			    "policy " desc " name index is not built");  \
+			return STATUS_ERR;                               \
+		}                                                        \
+		*name = p->p.sym_val_to_name[sym][value - 1];            \
+		if (!*name) {                                            \
+			ERR(handle, "no " desc " has value %u", value);  \
+			return STATUS_ERR;                               \
+		}                                                        \
+		return STATUS_SUCCESS;                                   \
+	}
 
 #ifndef HAVE_REALLOCARRAY
 static inline void *reallocarray(void *ptr, size_t nmemb, size_t size)
