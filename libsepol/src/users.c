@@ -1,3 +1,6 @@
+#include <sepol/users.h>
+
+#include <stdint.h>
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
@@ -12,7 +15,16 @@
 #include <sepol/policydb/util.h>
 #include "policydb_internal.h"
 #include "user_internal.h"
+#include "cat_set_internal.h"
 #include "mls.h"
+
+struct sepol_user_iter {
+	const policydb_t *policydb;
+	uint32_t idx;
+	/* Upper bound on idx; 0 when the index is not built. */
+	uint32_t nprim;
+	size_t count;
+};
 
 static int user_to_record(sepol_handle_t *handle, const policydb_t *policydb,
 			  uint32_t user_idx, sepol_user_t **record)
@@ -572,6 +584,32 @@ err:
 	return STATUS_ERR;
 }
 
+DEFINE_VALUE_TO_NAME(sepol_user_value_to_name, "user", SYM_USERS)
+
+int sepol_user_query_by_value(sepol_handle_t *handle, const sepol_policydb_t *p,
+			      uint32_t value, sepol_user_t **response)
+{
+	if (!response)
+		return STATUS_ERR;
+	if (!p) {
+		*response = NULL;
+		return STATUS_ERR;
+	}
+
+	if (policydb_sym_unindexed(&p->p, SYM_USERS) || value < 1 ||
+	    value > p->p.p_users.nprim) {
+		*response = NULL;
+		return STATUS_SUCCESS;
+	}
+
+	if (!p->p.user_val_to_struct[value - 1]) {
+		*response = NULL;
+		return STATUS_SUCCESS;
+	}
+
+	return user_to_record(handle, &p->p, value - 1, response);
+}
+
 int sepol_user_exists(sepol_handle_t *handle __attribute__((unused)),
 		      const sepol_policydb_t *p, const sepol_user_key_t *key,
 		      int *response)
@@ -580,6 +618,11 @@ int sepol_user_exists(sepol_handle_t *handle __attribute__((unused)),
 
 	const char *cname;
 	sepol_user_key_unpack(key, &cname);
+
+	if (policydb_sym_unindexed(policydb, SYM_USERS)) {
+		*response = 0;
+		return STATUS_SUCCESS;
+	}
 
 	*response = (hashtab_search(policydb->p_users.table, cname) != NULL);
 
@@ -590,6 +633,11 @@ int sepol_user_count(sepol_handle_t *handle __attribute__((unused)),
 		     const sepol_policydb_t *p, unsigned int *response)
 {
 	const policydb_t *policydb = &p->p;
+	if (policydb_sym_unindexed(policydb, SYM_USERS)) {
+		*response = 0;
+		return STATUS_SUCCESS;
+	}
+
 	/* The users in the table: nprim also counts values no user uses. */
 	*response = policydb->p_users.table->nel;
 
@@ -604,6 +652,11 @@ int sepol_user_query(sepol_handle_t *handle, const sepol_policydb_t *p,
 
 	const char *cname;
 	sepol_user_key_unpack(key, &cname);
+
+	if (policydb_sym_unindexed(policydb, SYM_USERS)) {
+		*response = NULL;
+		return STATUS_SUCCESS;
+	}
 
 	usrdatum = hashtab_search(policydb->p_users.table, cname);
 
@@ -667,4 +720,166 @@ err:
 	ERR(handle, "could not iterate over users");
 	sepol_user_free(user);
 	return STATUS_ERR;
+}
+
+/* Users iterator */
+int sepol_user_iter_create(sepol_handle_t *handle, const sepol_policydb_t *p,
+			   sepol_user_iter_t **iter)
+{
+	if (!iter)
+		return STATUS_ERR;
+	if (!p) {
+		*iter = NULL;
+		return STATUS_ERR;
+	}
+
+	sepol_user_iter_t *new_iter = malloc(sizeof(sepol_user_iter_t));
+	if (!new_iter) {
+		ERR(handle, "out of memory");
+		*iter = NULL;
+		return STATUS_ERR;
+	}
+	new_iter->policydb = &p->p;
+	new_iter->idx = 0;
+	new_iter->count = 0;
+	new_iter->nprim = !policydb_sym_unindexed(&p->p, SYM_USERS) ?
+				  p->p.p_users.nprim :
+				  0;
+	for (uint32_t i = 0; i < new_iter->nprim; i++) {
+		if (new_iter->policydb->user_val_to_struct[i])
+			new_iter->count++;
+	}
+
+	*iter = new_iter;
+	return STATUS_SUCCESS;
+}
+
+void sepol_user_iter_destroy(sepol_user_iter_t *iter)
+{
+	free(iter);
+}
+
+size_t sepol_user_iter_get_count(const sepol_user_iter_t *iter)
+{
+	if (!iter)
+		return 0;
+	return iter->count;
+}
+
+int sepol_user_iter_next(sepol_handle_t *handle, sepol_user_iter_t *iter,
+			 sepol_user_t **item, int *has_next)
+{
+	if (!item || !has_next)
+		return STATUS_ERR;
+	*has_next = 0;
+	if (!iter) {
+		*item = NULL;
+		return STATUS_ERR;
+	}
+
+	while (iter->idx < iter->nprim) {
+		unsigned int idx = iter->idx;
+		iter->idx++;
+		if (iter->policydb->user_val_to_struct[idx]) {
+			sepol_user_t *user;
+			int status = user_to_record(handle, iter->policydb, idx,
+						    &user);
+			*item = user;
+			if (status)
+				return status;
+			*has_next = 1;
+			return STATUS_SUCCESS;
+		}
+	}
+
+	*item = NULL;
+	return STATUS_SUCCESS;
+}
+
+static const user_datum_t *user_datum_by_value(const sepol_policydb_t *p,
+					       uint32_t value)
+{
+	if (!p || policydb_sym_unindexed(&p->p, SYM_USERS) || value < 1 ||
+	    value > p->p.p_users.nprim)
+		return NULL;
+	return p->p.user_val_to_struct[value - 1];
+}
+
+uint32_t sepol_user_get_dflt_level_sens(const sepol_policydb_t *p,
+					uint32_t user_value)
+{
+	const user_datum_t *u = user_datum_by_value(p, user_value);
+	if (!u)
+		return 0;
+	return u->exp_dfltlevel.sens;
+}
+
+int sepol_user_get_dflt_level_cat(sepol_handle_t *handle
+				  __attribute__((unused)),
+				  const sepol_policydb_t *p,
+				  uint32_t user_value,
+				  sepol_cat_set_iter_t **cat_iter)
+{
+	if (!cat_iter)
+		return STATUS_ERR;
+
+	const user_datum_t *u = user_datum_by_value(p, user_value);
+	if (!u) {
+		*cat_iter = NULL;
+		return STATUS_SUCCESS;
+	}
+	return cat_set_iter_create_from_ebitmap(&u->exp_dfltlevel.cat,
+						cat_iter);
+}
+
+uint32_t sepol_user_get_range_low_sens(const sepol_policydb_t *p,
+				       uint32_t user_value)
+{
+	const user_datum_t *u = user_datum_by_value(p, user_value);
+	if (!u)
+		return 0;
+	return u->exp_range.level[0].sens;
+}
+
+uint32_t sepol_user_get_range_high_sens(const sepol_policydb_t *p,
+					uint32_t user_value)
+{
+	const user_datum_t *u = user_datum_by_value(p, user_value);
+	if (!u)
+		return 0;
+	return u->exp_range.level[1].sens;
+}
+
+int sepol_user_get_range_low_cat(sepol_handle_t *handle __attribute__((unused)),
+				 const sepol_policydb_t *p, uint32_t user_value,
+				 sepol_cat_set_iter_t **cat_iter)
+{
+	if (!cat_iter)
+		return STATUS_ERR;
+
+	const user_datum_t *u = user_datum_by_value(p, user_value);
+	if (!u) {
+		*cat_iter = NULL;
+		return STATUS_SUCCESS;
+	}
+	return cat_set_iter_create_from_ebitmap(&u->exp_range.level[0].cat,
+						cat_iter);
+}
+
+int sepol_user_get_range_high_cat(sepol_handle_t *handle
+				  __attribute__((unused)),
+				  const sepol_policydb_t *p,
+				  uint32_t user_value,
+				  sepol_cat_set_iter_t **cat_iter)
+{
+	if (!cat_iter)
+		return STATUS_ERR;
+
+	const user_datum_t *u = user_datum_by_value(p, user_value);
+	if (!u) {
+		*cat_iter = NULL;
+		return STATUS_SUCCESS;
+	}
+	return cat_set_iter_create_from_ebitmap(&u->exp_range.level[1].cat,
+						cat_iter);
 }
