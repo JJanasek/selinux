@@ -48,6 +48,7 @@
 #define EXPR_BUF_SIZE 1024
 #define STACK_LEN 32
 
+#include <errno.h>
 #include <stdlib.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -125,6 +126,58 @@ int sepol_set_sidtab(sidtab_t *s)
 {
 	sidtab = s;
 	return 0;
+}
+
+/*
+ * Returns the sidtab currently installed via sepol_set_sidtab(), or NULL
+ * if none is active. Used internally (e.g. by sepol_sid_table_free()) to
+ * detect whether a given sidtab is the one actually in use, since
+ * sepol_set_sidtab() can be called directly and bypass any bookkeeping
+ * done by higher-level wrappers such as sepol_sid_table_activate().
+ */
+sidtab_t *sepol_get_sidtab(void)
+{
+	return sidtab;
+}
+
+/*
+ * Reinstall the built-in default SID table. Every sidtab user in this file
+ * dereferences the global unconditionally (sepol_sidtab_init(),
+ * sepol_sidtab_shutdown()) or degrades to a silent lookup failure
+ * (sepol_sidtab_search()), so the global must never be left NULL. Callers
+ * that destroy the currently-active table - sepol_sid_table_free() - use
+ * this instead of clearing the global.
+ *
+ * Note this reinstalls the built-in default, not whatever happened to be
+ * installed before the freed table was activated: no previous-sidtab
+ * bookkeeping is kept, deliberately, for the reason documented at
+ * sepol_sid_table_free(). A caller that installed its own table via
+ * sepol_set_sidtab() and wants it back must reinstall it.
+ *
+ * This restores the pointer only; it deliberately does not allocate
+ * mysidtab.htable. That leaves the global in exactly the state a fresh
+ * process starts in - non-NULL, empty, htable not yet allocated - which
+ * is the state every caller here is already written to cope with, and it
+ * is what makes the reinstalled table safe to hand straight back to
+ * sepol_sidtab_init(). Allocating here instead would be worse than
+ * useless: sepol_set_policydb_from_file(), the very path whose crash this
+ * function exists to prevent, calls sepol_sidtab_init(sidtab)
+ * unconditionally on the next line, which would overwrite and leak the
+ * table just allocated (confirmed under -fsanitize=address). There is
+ * also no way to report an allocation failure through a void interface.
+ *
+ * The shutdown flag is cleared explicitly because nothing else clears
+ * it: sepol_sidtab_shutdown() sets it, sepol_sidtab_destroy() leaves it
+ * alone, and only sepol_sidtab_init()/sepol_sidtab_set() reset it. If a
+ * sepol_load_policy() failed on a path after its sepol_sidtab_shutdown()
+ * call, mysidtab would otherwise stay permanently shut down and every
+ * later sepol_context_to_sid() that needs a new SID would return
+ * -ENOMEM, which is not "the state a fresh process starts in".
+ */
+void sepol_reset_sidtab(void)
+{
+	mysidtab.shutdown = 0;
+	sidtab = &mysidtab;
 }
 
 int sepol_set_policydb(policydb_t *p)
@@ -1304,6 +1357,26 @@ int sepol_sid_to_context(sepol_security_id_t sid,
 	}
 	rc = context_to_string(NULL, policydb, context, scontext, scontext_len);
 out:
+	return rc;
+}
+
+int sepol_sid_to_context_record(sepol_handle_t *handle, sepol_security_id_t sid,
+				sepol_context_t **record)
+{
+	context_struct_t *context;
+	int rc;
+
+	if (!record)
+		return STATUS_ERR;
+	*record = NULL;
+
+	context = sepol_sidtab_search(sidtab, sid);
+	if (!context) {
+		ERR(handle, "unrecognized SID %u", sid);
+		return STATUS_ERR;
+	}
+
+	rc = context_to_record(handle, policydb, context, record);
 	return rc;
 }
 

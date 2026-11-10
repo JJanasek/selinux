@@ -12,10 +12,19 @@
 #include <limits.h>
 #include <stdio.h>
 
+#include <sepol/policydb/policydb.h>
 #include <sepol/policydb/sidtab.h>
+#include <sepol/sid_table.h>
 
+#include "debug.h"
 #include "flask.h"
 #include "private.h"
+
+extern int sepol_set_sidtab(sidtab_t *s);
+
+struct sepol_sid_table {
+	sidtab_t tab;
+};
 
 #define SIDTAB_HASH(sid) (sid & SIDTAB_HASH_MASK)
 
@@ -25,6 +34,9 @@
 
 int sepol_sidtab_init(sidtab_t *s)
 {
+	if (!s)
+		return -EINVAL;
+
 	s->htable = calloc(SIDTAB_SIZE, sizeof(sidtab_ptr_t));
 	if (!s->htable)
 		return -ENOMEM;
@@ -175,6 +187,17 @@ sepol_sidtab_search_context(sidtab_t *s, context_struct_t *context)
 	int i;
 	sidtab_node_t *cur;
 
+	/*
+	 * The only htable[] walk in this file that was not already guarded.
+	 * A sidtab whose htable has not been allocated yet is empty, not
+	 * invalid: that is the state the process-global table is in before
+	 * any policy is loaded, and the state sepol_reset_sidtab() puts it
+	 * back into. Report "not found", the same answer an allocated but
+	 * empty table gives.
+	 */
+	if (!s || !s->htable)
+		return 0;
+
 	for (i = 0; i < SIDTAB_SIZE; i++) {
 		cur = s->htable[i];
 		while (cur != NULL) {
@@ -193,6 +216,16 @@ int sepol_sidtab_context_to_sid(sidtab_t *s, context_struct_t *context,
 	int ret = 0;
 
 	*out_sid = SEPOL_SECSID_NULL;
+
+	/*
+	 * Defence in depth, to match the guards on the rest of this file:
+	 * the allocate-a-new-SID path below dereferences s unconditionally
+	 * (s->next_sid, s->shutdown), and sepol_sidtab_search_context()
+	 * now reports "not found" rather than crashing, which would
+	 * otherwise route a NULL table straight into that path.
+	 */
+	if (!s)
+		return -EINVAL;
 
 	sid = sepol_sidtab_search_context(s, context);
 	if (!sid) {
@@ -273,6 +306,9 @@ void sepol_sidtab_destroy(sidtab_t *s)
 
 void sepol_sidtab_set(sidtab_t *dst, sidtab_t *src)
 {
+	if (!dst || !src)
+		return;
+
 	SIDTAB_LOCK(src);
 	dst->htable = src->htable;
 	dst->nel = src->nel;
@@ -283,9 +319,87 @@ void sepol_sidtab_set(sidtab_t *dst, sidtab_t *src)
 
 void sepol_sidtab_shutdown(sidtab_t *s)
 {
+	if (!s)
+		return;
+
 	SIDTAB_LOCK(s);
 	s->shutdown = 1;
 	SIDTAB_UNLOCK(s);
+}
+
+sepol_sid_table_t *sepol_sid_table_new(void)
+{
+	sepol_sid_table_t *st;
+
+	st = calloc(1, sizeof(*st));
+	if (!st)
+		return NULL;
+	if (sepol_sidtab_init(&st->tab) < 0) {
+		free(st);
+		return NULL;
+	}
+	return st;
+}
+
+void sepol_sid_table_free(sepol_sid_table_t *tab)
+{
+	if (!tab)
+		return;
+	/*
+	 * Compare against the actual, currently-installed sidtab rather
+	 * than tracking "did we last install this via
+	 * sepol_sid_table_activate()" in a separate variable: the latter
+	 * can desynchronize from reality if sepol_set_sidtab() is later
+	 * called directly (it is a separate public API), which would
+	 * otherwise cause this function to incorrectly clear an unrelated,
+	 * still-active global sidtab.
+	 *
+	 * Restore the library's built-in default table rather than clearing
+	 * the global to NULL: services.c has always been able to assume a
+	 * non-NULL global sidtab, and installing NULL here would crash
+	 * pre-existing public entry points such as
+	 * sepol_set_policydb_from_file() (sepol_sidtab_init()) and
+	 * sepol_load_policy() (sepol_sidtab_shutdown()).
+	 */
+	if (sepol_get_sidtab() == &tab->tab)
+		sepol_reset_sidtab();
+	sepol_sidtab_destroy(&tab->tab);
+	free(tab);
+}
+
+int sepol_sid_table_load_isids(sepol_sid_table_t *tab,
+			       sepol_policydb_t *policydb)
+{
+	sidtab_t tmp;
+	int rc;
+
+	if (!tab || !policydb)
+		return STATUS_ERR;
+
+	/*
+	 * Build the reloaded table into a local temporary first. Destroying
+	 * the caller's existing table before knowing whether the reload
+	 * even succeeds (policydb_load_isids() can fail on OOM or on a
+	 * malformed policydb with duplicate initial SIDs) would permanently
+	 * blank out a previously-valid SID table on failure, breaking every
+	 * subsequent sepol_sidtab_search() lookup with no way to recover.
+	 */
+	rc = policydb_load_isids(&policydb->p, &tmp);
+	if (rc) {
+		sepol_sidtab_destroy(&tmp);
+		return STATUS_ERR;
+	}
+
+	sepol_sidtab_destroy(&tab->tab);
+	sepol_sidtab_set(&tab->tab, &tmp);
+	return 0;
+}
+
+int sepol_sid_table_activate(sepol_sid_table_t *tab)
+{
+	if (!tab)
+		return STATUS_ERR;
+	return sepol_set_sidtab(&tab->tab);
 }
 
 /* FLASK */

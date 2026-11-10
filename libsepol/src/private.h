@@ -195,6 +195,16 @@ extern int str_read(char **strp, struct policy_file *fp, size_t len);
 		return STATUS_SUCCESS;                                   \
 	}
 
+/* Process-global active SID table (services.c); used by sid_table wrappers. */
+sidtab_t *sepol_get_sidtab(void);
+
+/*
+ * Reinstall the library's built-in default SID table as the process-global
+ * one. Used by sepol_sid_table_free() to preserve the invariant that the
+ * global sidtab is never NULL, which the rest of services.c relies on.
+ */
+void sepol_reset_sidtab(void);
+
 #ifndef HAVE_REALLOCARRAY
 static inline void *reallocarray(void *ptr, size_t nmemb, size_t size)
 {
