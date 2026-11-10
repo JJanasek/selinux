@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stddef.h>
 #include <stdlib.h>
 
 #include "handle.h"
@@ -116,6 +117,11 @@ int sepol_bool_count(sepol_handle_t *handle __attribute__((unused)),
 		     const sepol_policydb_t *p, unsigned int *response)
 {
 	const policydb_t *policydb = &p->p;
+	if (policydb_sym_unindexed(policydb, SYM_BOOLS)) {
+		*response = 0;
+		return STATUS_SUCCESS;
+	}
+
 	/* The booleans in the table: nprim also counts values no boolean uses. */
 	*response = policydb->p_bools.table->nel;
 
@@ -130,6 +136,12 @@ int sepol_bool_exists(sepol_handle_t *handle, const sepol_policydb_t *p,
 	const char *cname;
 	char *name = NULL;
 	sepol_bool_key_unpack(key, &cname);
+
+	if (policydb_sym_unindexed(policydb, SYM_BOOLS)) {
+		*response = 0;
+		return STATUS_SUCCESS;
+	}
+
 	name = strdup(cname);
 
 	if (!name) {
@@ -154,6 +166,12 @@ int sepol_bool_query(sepol_handle_t *handle, const sepol_policydb_t *p,
 	const char *cname;
 	char *name = NULL;
 	sepol_bool_key_unpack(key, &cname);
+
+	if (policydb_sym_unindexed(policydb, SYM_BOOLS)) {
+		*response = NULL;
+		return STATUS_SUCCESS;
+	}
+
 	name = strdup(cname);
 
 	if (!name)
@@ -226,4 +244,113 @@ err:
 	ERR(handle, "could not iterate over booleans");
 	sepol_bool_free(boolean);
 	return STATUS_ERR;
+}
+
+DEFINE_VALUE_TO_NAME(sepol_bool_value_to_name, "boolean", SYM_BOOLS)
+
+int sepol_bool_query_by_value(sepol_handle_t *handle, const sepol_policydb_t *p,
+			      uint32_t value, sepol_bool_t **response)
+{
+	if (!response)
+		return STATUS_ERR;
+	if (!p) {
+		*response = NULL;
+		return STATUS_ERR;
+	}
+
+	if (policydb_sym_unindexed(&p->p, SYM_BOOLS) || value < 1 ||
+	    value > p->p.p_bools.nprim) {
+		*response = NULL;
+		return STATUS_SUCCESS;
+	}
+
+	if (!p->p.bool_val_to_struct[value - 1]) {
+		*response = NULL;
+		return STATUS_SUCCESS;
+	}
+
+	return bool_to_record(handle, &p->p, value - 1, response);
+}
+
+/* ---- Boolean iterator ---- */
+
+struct sepol_bool_iter {
+	const policydb_t *policydb;
+	uint32_t idx;
+	/* Upper bound on idx; 0 when the index is not built. */
+	uint32_t nprim;
+	size_t count;
+};
+
+int sepol_bool_iter_create(sepol_handle_t *handle, const sepol_policydb_t *p,
+			   sepol_bool_iter_t **iter)
+{
+	if (!iter)
+		return STATUS_ERR;
+	if (!p) {
+		*iter = NULL;
+		return STATUS_ERR;
+	}
+
+	sepol_bool_iter_t *new_iter = malloc(sizeof(sepol_bool_iter_t));
+	if (!new_iter) {
+		ERR(handle, "out of memory");
+		*iter = NULL;
+		return STATUS_ERR;
+	}
+	new_iter->policydb = &p->p;
+	new_iter->idx = 0;
+	new_iter->count = 0;
+	new_iter->nprim = !policydb_sym_unindexed(&p->p, SYM_BOOLS) ?
+				  p->p.p_bools.nprim :
+				  0;
+	for (uint32_t i = 0; i < new_iter->nprim; i++) {
+		if (new_iter->policydb->bool_val_to_struct[i])
+			new_iter->count++;
+	}
+
+	*iter = new_iter;
+	return STATUS_SUCCESS;
+}
+
+void sepol_bool_iter_destroy(sepol_bool_iter_t *iter)
+{
+	free(iter);
+}
+
+size_t sepol_bool_iter_get_count(const sepol_bool_iter_t *iter)
+{
+	if (!iter)
+		return 0;
+	return iter->count;
+}
+
+int sepol_bool_iter_next(sepol_handle_t *handle, sepol_bool_iter_t *iter,
+			 sepol_bool_t **item, int *has_next)
+{
+	if (!item || !has_next)
+		return STATUS_ERR;
+	*has_next = 0;
+	if (!iter) {
+		*item = NULL;
+		return STATUS_ERR;
+	}
+
+	while (iter->idx < iter->nprim) {
+		unsigned int idx = iter->idx;
+		cond_bool_datum_t *datum =
+			iter->policydb->bool_val_to_struct[idx];
+		iter->idx++;
+		if (datum) {
+			int status = bool_to_record(handle, iter->policydb, idx,
+						    item);
+			if (status)
+				return status;
+			*has_next = 1;
+			return STATUS_SUCCESS;
+		}
+	}
+
+	*item = NULL;
+	return STATUS_SUCCESS;
 }
