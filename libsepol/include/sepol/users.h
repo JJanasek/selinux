@@ -51,6 +51,11 @@ extern int sepol_user_exists(sepol_handle_t *handle,
  * cannot be passed back to sepol_user_modify() unless the level and range
  * are set first. A level or category that the policy does not define is
  * an error.
+ *
+ * On a base or module policydb, what an optional block adds to a user is
+ * missing; see "Optional blocks" in sepol/policydb.h. There a user's roles
+ * can also include role attributes, which a kernel policy replaces with
+ * their member roles.
  */
 extern int sepol_user_query(sepol_handle_t *handle, const sepol_policydb_t *p,
 			    const sepol_user_key_t *key,

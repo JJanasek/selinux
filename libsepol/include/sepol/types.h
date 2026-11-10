@@ -52,7 +52,11 @@ extern int sepol_type_exists(sepol_handle_t *handle,
  *
  * For an attribute the members are reported. In a kernel-format policydb
  * these are types; in a source-format policydb an attribute can also list
- * other attributes, which are reported as they are, not flattened. */
+ * other attributes, which are reported as they are, not flattened.
+ *
+ * On a base or module policydb, what an optional block adds to a type is
+ * missing; see "Optional blocks" in sepol/policydb.h.
+ */
 extern int sepol_type_query(sepol_handle_t *handle, const sepol_policydb_t *p,
 			    const sepol_type_key_t *key,
 			    sepol_type_t **response);

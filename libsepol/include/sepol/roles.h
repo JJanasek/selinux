@@ -28,7 +28,14 @@ extern int sepol_role_count(sepol_handle_t *handle, const sepol_policydb_t *p,
 extern int sepol_role_exists(sepol_handle_t *handle, const sepol_policydb_t *p,
 			     const sepol_role_key_t *key, int *response);
 
-/* Query a role - returns the role or NULL if not found */
+/*
+ * Query a role - returns the role or NULL if not found.
+ *
+ * On a base or module policydb, what an optional block adds to a role is
+ * missing; see "Optional blocks" in sepol/policydb.h. Role attributes are
+ * not expanded there either: the types given to a role attribute are not
+ * reported for its member roles, as they are on a kernel policy.
+ */
 extern int sepol_role_query(sepol_handle_t *handle, const sepol_policydb_t *p,
 			    const sepol_role_key_t *key,
 			    sepol_role_t **response);

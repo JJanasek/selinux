@@ -1,8 +1,43 @@
+#include <assert.h>
 #include <stdlib.h>
 
 #include "debug.h"
+#include <sepol/constants.h>
+#include <sepol/policydb.h>
+#include <sepol/policydb/avtab.h>
 #include <sepol/policydb/policydb.h>
+#include <sepol/policydb/services.h>
 #include "policydb_internal.h"
+
+/*
+ * <sepol/constants.h> repeats the values of these internal macros under a
+ * SEPOL_ prefix, so that API users need no internal header. Keep the two
+ * in step.
+ */
+#define SEPOL_SAME_AS(name) \
+	static_assert(SEPOL_##name == (name), "SEPOL_" #name " != " #name)
+SEPOL_SAME_AS(AVTAB_ALLOWED);
+SEPOL_SAME_AS(AVTAB_AUDITALLOW);
+SEPOL_SAME_AS(AVTAB_AUDITDENY);
+SEPOL_SAME_AS(AVTAB_AV);
+SEPOL_SAME_AS(AVTAB_CHANGE);
+SEPOL_SAME_AS(AVTAB_MEMBER);
+SEPOL_SAME_AS(AVTAB_TRANSITION);
+SEPOL_SAME_AS(AVTAB_TYPE);
+SEPOL_SAME_AS(AVTAB_XPERMS);
+SEPOL_SAME_AS(AVTAB_XPERMS_ALLOWED);
+SEPOL_SAME_AS(AVTAB_XPERMS_AUDITALLOW);
+SEPOL_SAME_AS(AVTAB_XPERMS_DONTAUDIT);
+SEPOL_SAME_AS(AVTAB_XPERMS_IOCTLDRIVER);
+SEPOL_SAME_AS(AVTAB_XPERMS_IOCTLFUNCTION);
+SEPOL_SAME_AS(AVTAB_XPERMS_NLMSG);
+SEPOL_SAME_AS(EXTENDED_PERMS_LEN);
+SEPOL_SAME_AS(SECURITY_FS_USE_GENFS);
+SEPOL_SAME_AS(SECURITY_FS_USE_NONE);
+SEPOL_SAME_AS(SECURITY_FS_USE_TASK);
+SEPOL_SAME_AS(SECURITY_FS_USE_TRANS);
+SEPOL_SAME_AS(SECURITY_FS_USE_XATTR);
+#undef SEPOL_SAME_AS
 
 /* Policy file interfaces. */
 
@@ -130,6 +165,11 @@ int sepol_policydb_set_vers(sepol_policydb_t *sp, unsigned int vers)
 	return 0;
 }
 
+unsigned int sepol_policydb_get_vers(const sepol_policydb_t *sp)
+{
+	return sp ? sp->p.policyvers : 0;
+}
+
 int sepol_policydb_set_handle_unknown(sepol_policydb_t *sp,
 				      unsigned int handle_unknown)
 {
@@ -148,6 +188,11 @@ int sepol_policydb_set_handle_unknown(sepol_policydb_t *sp,
 	return 0;
 }
 
+unsigned int sepol_policydb_get_handle_unknown(const sepol_policydb_t *sp)
+{
+	return sp ? sp->p.handle_unknown : 0;
+}
+
 int sepol_policydb_set_target_platform(sepol_policydb_t *sp,
 				       int target_platform)
 {
@@ -163,6 +208,11 @@ int sepol_policydb_set_target_platform(sepol_policydb_t *sp,
 
 	p->target_platform = target_platform;
 	return 0;
+}
+
+int sepol_policydb_get_target_platform(const sepol_policydb_t *sp)
+{
+	return sp ? sp->p.target_platform : SEPOL_TARGET_SELINUX;
 }
 
 int sepol_policydb_optimize(sepol_policydb_t *p)
