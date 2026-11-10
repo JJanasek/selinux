@@ -31,6 +31,7 @@
 
 #include <stdlib.h>
 #include <limits.h>
+#include <string.h>
 
 int test_load_policy(policydb_t *p, int policy_type, int mls,
 		     const char *test_name, const char *policy_name)
@@ -83,4 +84,9 @@ avrule_decl_t *test_find_decl_by_sym(policydb_t *p, int symtab, const char *sym)
 	}
 
 	return p->decl_val_to_struct[scope->decl_ids[0] - 1];
+}
+
+int qstrcmp(const void *a, const void *b)
+{
+	return strcmp(*(char **)a, *(char **)b);
 }
