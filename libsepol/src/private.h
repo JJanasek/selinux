@@ -112,6 +112,89 @@ extern size_t put_entry(const void *ptr, size_t size, size_t n,
 			struct policy_file *fp);
 extern int str_read(char **strp, struct policy_file *fp, size_t len);
 
+/*
+ * Unindexed policydbs
+ * ===================
+ * A policydb's reverse-lookup indexes - p->TYPE_val_to_struct and the
+ * p->sym_val_to_name[] arrays - are built by policydb_index_classes() and
+ * policydb_index_others(), which run as part of policydb_read() and of
+ * expand_module(). Between sepol_policydb_create() and that point every one
+ * of those arrays is NULL, while the symtab nprim counters may already be
+ * non-zero: policydb_init() declares object_r, so p_roles.nprim == 1 on a
+ * freshly created policydb.
+ *
+ * Bounds-checking a value against nprim is therefore NOT sufficient to make
+ * indexing a reverse-lookup array safe; the array pointer itself has to be
+ * checked. Introspection APIs report an unindexed policydb as an empty
+ * symbol space, consistently across all of them:
+ *
+ *   *_count()           -> 0, STATUS_SUCCESS
+ *   *_exists()          -> *response = 0, STATUS_SUCCESS ("not present")
+ *   *_iter_create()     -> an empty iterator (get_count() 0, next() NULL)
+ *   *_query_by_value()  -> *response = NULL, STATUS_SUCCESS ("not found")
+ *   *_query()           -> *response = NULL, STATUS_SUCCESS ("not found")
+ *   *_value_to_name()   -> *name = NULL, STATUS_ERR (as for an invalid value)
+ *
+ * so a caller can never be told a symbol exists, or obtain a non-zero count
+ * for it, and then be unable to retrieve it. Note *_exists() answers "not
+ * present" even though the symbol may be in the hashtab - object_r is, on a
+ * freshly created policydb - precisely to keep that guarantee.
+ *
+ * Note that a NULL reverse-lookup array is only evidence of an unindexed
+ * policydb when the symbol table claims entries: policydb_index_others()
+ * allocates these arrays with nprim elements, so a legitimately indexed
+ * but empty symbol table can have a NULL array too. The two predicates
+ * below keep that distinction.
+ */
+
+/* True when the index exists and has at least one slot to look at. */
+#define POLICYDB_SYM_INDEXED(p, nprim_field, index_field) \
+	((p)->index_field != NULL && (p)->nprim_field.nprim > 0)
+
+/*
+ * True when the index is missing although the symbol table claims
+ * entries - i.e. genuinely unindexed, as opposed to indexed-but-empty.
+ */
+#define POLICYDB_SYM_UNINDEXED(p, nprim_field, index_field) \
+	((p)->index_field == NULL && (p)->nprim_field.nprim > 0)
+
+/*
+ * Generate a sepol_*_value_to_name() implementation: bounds-check "value"
+ * against p->p.NPRIM_FIELD.nprim and index p->p.VAL_TO_NAME_FIELD[value - 1].
+ * All sepol_*_value_to_name() functions share this exact shape, differing
+ * only in which symbol table / reverse-lookup array they use.
+ */
+#define DEFINE_VALUE_TO_NAME(fn, desc, nprim_field, val_to_name_field)   \
+	int fn(sepol_handle_t *handle, const sepol_policydb_t *p,        \
+	       uint32_t value, const char **name)                        \
+	{                                                                \
+		if (!name)                                               \
+			return STATUS_ERR;                               \
+                                                                         \
+		if (!p) {                                                \
+			*name = NULL;                                    \
+			return STATUS_ERR;                               \
+		}                                                        \
+                                                                         \
+		if (value < 1 || value > p->p.nprim_field.nprim) {       \
+			ERR(handle, "invalid " desc " value %u", value); \
+			*name = NULL;                                    \
+			return STATUS_ERR;                               \
+		}                                                        \
+                                                                         \
+		/* See "Unindexed policydbs" above. */                   \
+		if (POLICYDB_SYM_UNINDEXED(&p->p, nprim_field,           \
+					   val_to_name_field)) {         \
+			ERR(handle,                                      \
+			    "policy " desc " name index is not built");  \
+			*name = NULL;                                    \
+			return STATUS_ERR;                               \
+		}                                                        \
+                                                                         \
+		*name = p->p.val_to_name_field[value - 1];               \
+		return STATUS_SUCCESS;                                   \
+	}
+
 #ifndef HAVE_REALLOCARRAY
 static inline void *reallocarray(void *ptr, size_t nmemb, size_t size)
 {
