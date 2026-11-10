@@ -2,6 +2,7 @@
 #include <string.h>
 #include <errno.h>
 
+#include <sepol/context.h>
 #include <sepol/policydb/policydb.h>
 #include <sepol/policydb/services.h>
 #include "context_internal.h"
@@ -368,4 +369,204 @@ int sepol_context_check(sepol_handle_t *handle,
 	context_destroy(con);
 	free(con);
 	return ret;
+}
+
+/*
+ * Populate ctx from policy-internal values (1-based) and optional MLS range text.
+ */
+static int values_prepare_context(sepol_handle_t *handle, const policydb_t *p,
+				  uint32_t user_val, uint32_t role_val,
+				  uint32_t type_val, const char *mls_range,
+				  context_struct_t *ctx)
+{
+	type_datum_t *typdatum;
+
+	if (policydb_sym_unindexed(p, SYM_USERS) ||
+	    policydb_sym_unindexed(p, SYM_ROLES) ||
+	    policydb_sym_unindexed(p, SYM_TYPES)) {
+		ERR(handle, "policy symbol indexes are not built");
+		errno = EINVAL;
+		return STATUS_ERR;
+	}
+
+	if (user_val < 1 || user_val > p->p_users.nprim ||
+	    !p->p_user_val_to_name[user_val - 1]) {
+		ERR(handle, "invalid user value %u", user_val);
+		errno = EINVAL;
+		return STATUS_ERR;
+	}
+
+	if (role_val < 1 || role_val > p->p_roles.nprim ||
+	    !p->p_role_val_to_name[role_val - 1]) {
+		ERR(handle, "invalid role value %u", role_val);
+		errno = EINVAL;
+		return STATUS_ERR;
+	}
+
+	if (type_val < 1 || type_val > p->p_types.nprim ||
+	    !p->p_type_val_to_name[type_val - 1]) {
+		ERR(handle, "invalid type value %u", type_val);
+		errno = EINVAL;
+		return STATUS_ERR;
+	}
+
+	typdatum = p->type_val_to_struct[type_val - 1];
+	if (!typdatum || typdatum->flavor == TYPE_ATTRIB) {
+		ERR(handle, "invalid type value %u", type_val);
+		errno = EINVAL;
+		return STATUS_ERR;
+	}
+
+	ctx->user = user_val;
+	ctx->role = role_val;
+	ctx->type = type_val;
+
+	if (p->mls) {
+		if (!mls_range || !*mls_range) {
+			ERR(handle, "MLS is enabled but MLS range is missing");
+			errno = EINVAL;
+			return STATUS_ERR;
+		}
+		if (mls_from_string(handle, p, mls_range, ctx) < 0)
+			return STATUS_ERR;
+	} else {
+		if (mls_range && *mls_range) {
+			ERR(handle,
+			    "MLS is disabled, but MLS range \"%s\" was supplied",
+			    mls_range);
+			errno = EINVAL;
+			return STATUS_ERR;
+		}
+	}
+
+	if (!context_is_valid(p, ctx)) {
+		ERR(handle, "invalid security context from values");
+		errno = EINVAL;
+		return STATUS_ERR;
+	}
+
+	return STATUS_SUCCESS;
+}
+
+int sepol_values_to_context_string(sepol_handle_t *handle,
+				   const sepol_policydb_t *policydb,
+				   uint32_t user_val, uint32_t role_val,
+				   uint32_t type_val, const char *mls_range,
+				   char **out, size_t *out_len)
+{
+	const policydb_t *p;
+	context_struct_t ctx;
+	int rc;
+
+	if (!out || !out_len)
+		return STATUS_ERR;
+
+	*out = NULL;
+	*out_len = 0;
+	if (!policydb)
+		return STATUS_ERR;
+
+	p = &policydb->p;
+	context_init(&ctx);
+
+	rc = values_prepare_context(handle, p, user_val, role_val, type_val,
+				    mls_range, &ctx);
+	if (rc < 0)
+		goto out;
+
+	rc = context_to_string(handle, p, &ctx, out, out_len);
+out:
+	context_destroy(&ctx);
+	return rc;
+}
+
+int sepol_values_to_context_record(sepol_handle_t *handle,
+				   const sepol_policydb_t *policydb,
+				   uint32_t user_val, uint32_t role_val,
+				   uint32_t type_val, const char *mls_range,
+				   sepol_context_t **record)
+{
+	const policydb_t *p;
+	context_struct_t ctx;
+	int rc;
+
+	if (!record)
+		return STATUS_ERR;
+
+	*record = NULL;
+	if (!policydb)
+		return STATUS_ERR;
+
+	p = &policydb->p;
+	context_init(&ctx);
+
+	rc = values_prepare_context(handle, p, user_val, role_val, type_val,
+				    mls_range, &ctx);
+	if (rc < 0)
+		goto out;
+
+	rc = context_to_record(handle, p, &ctx, record);
+out:
+	context_destroy(&ctx);
+	return rc;
+}
+
+/*
+ * Find the context of initial SID `sid` in the policy. Unlike a sidtab
+ * lookup, an unknown SID is not mapped to the unlabeled SID. The context
+ * is borrowed from the policydb.
+ */
+static const context_struct_t *
+policydb_isid_context(sepol_handle_t *handle, const policydb_t *p, uint32_t sid)
+{
+	const ocontext_t *c;
+
+	for (c = p->ocontexts[OCON_ISID]; c; c = c->next) {
+		if (c->sid[0] == sid)
+			return &c->context[0];
+	}
+	ERR(handle, "SID %u not found in policy", sid);
+	return NULL;
+}
+
+int sepol_policydb_sid_to_context_string(sepol_handle_t *handle,
+					 const sepol_policydb_t *policydb,
+					 uint32_t sid, char **out,
+					 size_t *out_len)
+{
+	const context_struct_t *ctx;
+
+	if (!out || !out_len)
+		return STATUS_ERR;
+
+	*out = NULL;
+	*out_len = 0;
+	if (!policydb)
+		return STATUS_ERR;
+
+	ctx = policydb_isid_context(handle, &policydb->p, sid);
+	if (!ctx)
+		return STATUS_ERR;
+
+	return context_to_string(handle, &policydb->p, ctx, out, out_len);
+}
+
+int sepol_policydb_sid_to_context_record(sepol_handle_t *handle,
+					 const sepol_policydb_t *policydb,
+					 uint32_t sid, sepol_context_t **record)
+{
+	const context_struct_t *ctx;
+
+	if (!record)
+		return STATUS_ERR;
+
+	*record = NULL;
+	if (!policydb)
+		return STATUS_ERR;
+
+	ctx = policydb_isid_context(handle, &policydb->p, sid);
+	if (!ctx)
+		return STATUS_ERR;
+
+	return context_to_record(handle, &policydb->p, ctx, record);
 }
