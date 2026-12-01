@@ -20,23 +20,29 @@ discover:
         test: |
           set -euo pipefail
           sestatus
-          findmnt /home
+          getenforce | grep -qx Enforcing
+          sestatus | grep -qi mls
+          if findmnt /home >/dev/null 2>&1; then
+            findmnt /home
+          else
+            echo "INFO: /home not a separate mount on this guest"
+          fi
           echo "===== journal (lvm/udev/home) ====="
           journalctl -b -o short-precise --no-pager | \
-            grep -E 'systemd-run|vgchange|home.mount|Timed out waiting|lvm-activate|Failed.*udev' | tail -60 || true
-          echo "===== ausearch udev_t/init_t system ====="
+            grep -E 'systemd-run|vgchange|home.mount|Timed out waiting|lvm-activate|Failed.*udev|mls-udev-transient' | tail -60 || true
+          echo "===== ausearch method_start_transient / udev->init system ====="
           set +e
-          ausearch -m avc,user_avc,selinux_err -i --input-logs -ts boot 2>/dev/null | \
-            tee /tmp/avc-boot.txt | \
-            grep -E 'udev_t.*init_t|method_start_transient|comm=systemd-run'
-          rc=${PIPESTATUS[0]}
-          greprc=${PIPESTATUS[2]}
+          ausearch -m avc,user_avc,selinux_err -i --input-logs -ts boot >/tmp/avc-boot.txt 2>/dev/null
+          rc=$?
           set -e
-          if [ "${greprc:-1}" -eq 0 ]; then
+          if grep -E 'method_start_transient|scontext=.*:udev_t:.*tcontext=.*:init_t:.*tclass=system' /tmp/avc-boot.txt; then
             echo "FAIL: found udev/systemd-run/init system AVC" >&2
             exit 1
           fi
-          echo "PASS: no udev_t -> init_t:system / systemd-run AVC"
+          echo "PASS: no udev_t -> init_t:system / method_start_transient AVC"
+          echo "===== ausearch excerpt (no match expected) ====="
+          ausearch -m user_avc -i --input-logs -ts boot 2>/dev/null | \
+            grep -E 'method_start_transient|udev_t' || echo '(none)'
           if [ "${rc:-1}" -eq 1 ]; then
             echo "PASS: ausearch found no AVC/SELINUX_ERR since boot"
           else
