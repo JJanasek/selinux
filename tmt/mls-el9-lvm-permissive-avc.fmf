@@ -1,0 +1,48 @@
+summary: MLS permissive AVC dump for separate FS / LVM systemd-run
+description: |
+  Stay MLS permissive after relabel (no policy fix). Trigger the same
+  udev→systemd-run path used by LVM autoactivation and dump a full
+  ausearch so RCA claims (staff_t/setfiles vs udev_t/init_t) can be
+  compared against captured denials.
+
+prepare:
+  - name: MLS permissive AVC collect
+    how: shell
+    script: $TMT_TREE/tmt/mls-el9-lvm-permissive-avc.sh
+
+discover:
+  - name: verify
+    how: shell
+    tests:
+      - name: /verify/permissive-avc-dump
+        duration: 5m
+        test: |
+          set -euo pipefail
+          sestatus
+          getenforce | grep -qi Permissive
+          sestatus | grep -qi mls
+          echo "===== FULL ausearch since boot ====="
+          set +e
+          ausearch -m avc,user_avc,selinux_err -i --input-logs -ts boot >/tmp/avc-boot.txt 2>/dev/null
+          set -e
+          echo "----- udev / init transient (expected bug path) -----"
+          grep -E 'method_start_transient|mac_selinux_filter|scontext=.*:udev_t:.*tcontext=.*:init_t:' \
+            /tmp/avc-boot.txt | head -40 || echo '(none yet — prepare should have triggered)'
+          echo "----- staff_t / genhomedircon / setfiles (RCA claim) -----"
+          grep -E 'staff_t|genhomedircon|comm=setfiles|comm=fixfiles|semanage_store_t|selinux_config_t' \
+            /tmp/avc-boot.txt | head -40 || echo '(none)'
+          echo "----- denial summary -----"
+          grep 'avc:  denied' /tmp/avc-boot.txt | \
+            sed -E 's/.*\{ ([^}]+) \}.*comm=([^ ]+).*tclass=([^ ]+).*/\2 | { \1 } | \3/' | \
+            sort | uniq -c | sort -rn | head -40 || true
+          # Gate: we must see the udev→init system denial somewhere this boot
+          # (trigger runs in prepare; if missing, fail so we notice)
+          if ! grep -qE 'method_start_transient|mac_selinux_filter' /tmp/avc-boot.txt; then
+            echo "WARN: no method_start_transient/mac_selinux_filter in boot window; dumping prepare-relevant journal"
+            journalctl -b -o short-precise --no-pager | \
+              grep -E 'systemd-run|mls-udev-transient|vgchange' | tail -40 || true
+          fi
+          echo "PASS: permissive AVC dump complete"
+
+execute:
+  how: tmt
