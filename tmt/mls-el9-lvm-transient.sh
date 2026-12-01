@@ -210,11 +210,12 @@ case "$reboot_count" in
     sleep 1
     STAFF_TS=$(date +%T)
     set +e
-    runcon "$STAFF_CTX" -- id -Z
+    # RHEL runcon has no GNU '--' separator
+    runcon "$STAFF_CTX" id -Z
     # same tools called out in the staff_t AVC dump from the ticket
-    runcon "$STAFF_CTX" -- bash -c 'fixfiles -F onboot >/tmp/staff-fixfiles.out 2>&1; echo fixfiles_rc=$?'
-    runcon "$STAFF_CTX" -- bash -c 'setfiles -v -n -q /etc/selinux/mls/contexts/files/file_contexts /var/log/audit >/tmp/staff-setfiles.out 2>&1; echo setfiles_rc=$?'
-    runcon "$STAFF_CTX" -- bash -c 'semodule -l >/tmp/staff-semodule.out 2>&1; echo semodule_rc=$?'
+    runcon "$STAFF_CTX" bash -c 'fixfiles -F onboot >/tmp/staff-fixfiles.out 2>&1; echo fixfiles_rc=$?'
+    runcon "$STAFF_CTX" bash -c 'setfiles -v -n -q /etc/selinux/mls/contexts/files/file_contexts /var/log/audit >/tmp/staff-setfiles.out 2>&1; echo setfiles_rc=$?'
+    runcon "$STAFF_CTX" bash -c 'semodule -l >/tmp/staff-semodule.out 2>&1; echo semodule_rc=$?'
     set -e
     echo "----- staff tool output (informational) -----"
     cat /tmp/staff-fixfiles.out 2>/dev/null | tail -20 || true
