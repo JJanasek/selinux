@@ -1,40 +1,13 @@
 #!/bin/bash
-# EL9 MLS: separate /home LV + udev systemd-run transient-unit fix.
-set -eo pipefail
+# EL9 MLS: prove udev_t can start transient units (systemd-run) after fix,
+# with a separate /home LV when the VG has free space.
+set -euxo pipefail
 
 reboot_count="${TMT_REBOOT_COUNT:-0}"
 FIX_MOD=udev_mls_transient
 
-grow_lvm_free() {
-    # Best-effort: grow partition/PV so we can lvcreate /home
-    dnf install -y cloud-utils-growpart lvm2 xfsprogs >/dev/null 2>&1 || dnf install -y lvm2 xfsprogs >/dev/null
-    root_src=$(findmnt -n -o SOURCE /)
-    # e.g. /dev/mapper/cs-root or /dev/cs/root
-    if [[ "$root_src" == /dev/mapper/* ]]; then
-        dm=${root_src##*/}
-        vg=${dm%-*}
-        # mapper escapes: cs-root -> vg cs, lv root; rhel_foo-root harder
-        vg=$(lvs --noheadings -o vg_name "$root_src" 2>/dev/null | awk '{print $1}')
-    else
-        vg=$(lvs --noheadings -o vg_name "$root_src" 2>/dev/null | awk '{print $1}')
-    fi
-    : "${vg:?cannot detect VG}"
-    pv=$(pvs --noheadings -o pv_name -S "vg_name=$vg" | awk 'NR==1{print $1}')
-    echo "INFO: root=$root_src vg=$vg pv=$pv"
-    # grow disk partition if possible
-    if [ -n "$pv" ]; then
-        pkname=$(lsblk -no PKNAME "$pv" 2>/dev/null | head -1)
-        partnum=$(lsblk -no PARTNUM "$pv" 2>/dev/null | head -1)
-        if [ -n "$pkname" ] && [ -n "$partnum" ]; then
-            growpart "/dev/$pkname" "$partnum" || true
-            pvresize "$pv" || true
-        fi
-    fi
-    vgs "$vg"
-}
-
 install_fix_module() {
-    dnf install -y checkpolicy policycoreutils selinux-policy-devel >/dev/null
+    dnf install -y checkpolicy policycoreutils selinux-policy-devel
     tmp=$(mktemp -d)
     cat >"$tmp/$FIX_MOD.te" <<'TE'
 policy_module(udev_mls_transient, 1.0)
@@ -48,65 +21,94 @@ allow udev_t init_t:service start;
 TE
     make -C "$tmp" -f /usr/share/selinux/devel/Makefile "$FIX_MOD.pp"
     semodule -i "$tmp/$FIX_MOD.pp"
-    semodule -lfull | grep -F "$FIX_MOD" || semodule -l | grep -F "$FIX_MOD"
-    echo "INSTALLED $FIX_MOD"
+    semodule -l | grep -F "$FIX_MOD"
+}
+
+trigger_udev_systemd_run() {
+    # Runs systemd-run in udev_t via a one-shot udev rule (same path as LVM).
+    unit="mls-udev-transient-test"
+    systemctl reset-failed "$unit.service" 2>/dev/null || true
+    systemctl stop "$unit.service" 2>/dev/null || true
+    rm -f /etc/udev/rules.d/99-mls-udev-transient-test.rules
+    cat >/etc/udev/rules.d/99-mls-udev-transient-test.rules <<EOF
+ACTION=="add", SUBSYSTEM=="mem", KERNEL=="null", RUN+="/usr/bin/systemd-run --no-block --property DefaultDependencies=no --unit $unit /bin/true"
+EOF
+    udevadm control --reload
+    udevadm settle -t 30 || true
+    udevadm trigger --action=add --subsystem-match=mem --sysname-match=null
+    udevadm settle -t 30 || true
+    sleep 2
+    systemctl show -p ActiveState -p Result -p ExecMainStatus "$unit.service" || true
+    # cleanup rule so it does not fire forever
+    rm -f /etc/udev/rules.d/99-mls-udev-transient-test.rules
+    udevadm control --reload
 }
 
 ensure_separate_home() {
-    if findmnt -n /home >/dev/null 2>&1; then
-        src=$(findmnt -n -o SOURCE /home)
-        root_src=$(findmnt -n -o SOURCE /)
-        if [ "$src" != "$root_src" ]; then
-            echo "INFO: /home already on separate fs: $src"
-            findmnt /home
-            return 0
+    dnf install -y lvm2 xfsprogs util-linux
+    lsblk
+    vgs || true
+    pvs || true
+    root_src=$(findmnt -n -o SOURCE /)
+    echo "root_src=$root_src"
+    if ! lvs "$root_src" >/dev/null 2>&1; then
+        echo "WARN: root is not an LV; skip dedicated /home LV (AVC trigger still runs)"
+        return 0
+    fi
+    vg=$(lvs --noheadings -o vg_name "$root_src" | awk '{print $1}')
+    echo "vg=$vg"
+    # grow PV if possible
+    dnf install -y cloud-utils-growpart || true
+    pv=$(pvs --noheadings -o pv_name -S "vg_name=$vg" | awk 'NR==1{print $1}')
+    if [ -n "$pv" ]; then
+        pk=$(lsblk -no PKNAME "$pv" | head -1 || true)
+        pn=$(lsblk -no PARTNUM "$pv" | head -1 || true)
+        if [ -n "${pk:-}" ] && [ -n "${pn:-}" ]; then
+            growpart "/dev/$pk" "$pn" || true
+            pvresize "$pv" || true
         fi
-        echo "INFO: /home is on root fs ($src); creating dedicated LV"
     fi
-    grow_lvm_free
-    vg=$(lvs --noheadings -o vg_name "$(findmnt -n -o SOURCE /)" | awk '{print $1}')
-    free=$(vgs --noheadings --units m -o vg_free "$vg" | awk '{print int($1)}')
-    echo "INFO: VG=$vg free=${free}M"
+    free=$(vgs --noheadings --units m -o vg_free "$vg" | tr -d ' ' | awk '{print int($1)}')
+    echo "free=${free}M"
+    home_src=$(findmnt -n -o SOURCE /home 2>/dev/null || true)
+    if [ -n "$home_src" ] && [ "$home_src" != "$root_src" ]; then
+        echo "INFO: /home already separate: $home_src"
+        findmnt /home
+        return 0
+    fi
     if [ "${free:-0}" -lt 512 ]; then
-        echo "FAIL: need >=512M free in VG $vg for separate /home LV" >&2
-        vgs; pvs; lsblk; exit 1
+        echo "WARN: not enough VG free space for /home LV; continue with AVC trigger only"
+        return 0
     fi
-    # move existing /home aside
     umount /home 2>/dev/null || true
     mkdir -p /home
-    if [ -e "/dev/$vg/home_mls" ]; then
-        echo "INFO: LV home_mls already exists"
-    else
+    if ! [ -e "/dev/$vg/home_mls" ]; then
         lvcreate -y -L 512M -n home_mls "$vg"
         mkfs.xfs -f "/dev/$vg/home_mls"
     fi
     mkdir -p /mnt/home_mls
     mount "/dev/$vg/home_mls" /mnt/home_mls
-    if [ "$(ls -A /home 2>/dev/null)" ]; then
+    if [ "$(ls -A /home 2>/dev/null || true)" ]; then
         cp -a /home/. /mnt/home_mls/ || true
     fi
     umount /mnt/home_mls
     uuid=$(blkid -s UUID -o value "/dev/$vg/home_mls")
-    # replace any existing /home fstab line
     if grep -qE '[[:space:]]/home[[:space:]]' /etc/fstab; then
         sed -i -E 's|^[^#]*[[:space:]]/home[[:space:]].*|# &|' /etc/fstab
     fi
     grep -q "UUID=$uuid" /etc/fstab || echo "UUID=$uuid /home xfs defaults 0 2" >>/etc/fstab
     mount /home
     restorecon -Rv /home || true
-    echo "INFO: separate /home on /dev/$vg/home_mls uuid=$uuid"
     findmnt /home
-    lsblk
 }
 
 switch_mls_permissive() {
-    dnf install -y selinux-policy-mls policycoreutils-python-utils audit >/dev/null
+    dnf install -y selinux-policy-mls policycoreutils-python-utils audit
     sed -i 's/^SELINUX=.*/SELINUX=permissive/' /etc/selinux/config
     sed -i 's/^SELINUXTYPE=.*/SELINUXTYPE=mls/' /etc/selinux/config
     semanage login -N -m -s sysadm_u root || true
     semanage boolean -N -m --on ssh_sysadm_login || true
     fixfiles -F onboot
-    echo "INFO: MLS permissive + /.autorelabel"
     grep -E '^(SELINUX|SELINUXTYPE)=' /etc/selinux/config
 }
 
@@ -122,33 +124,69 @@ case "$reboot_count" in
         sleep 15
     done
     if [ -e /.autorelabel ]; then
-        echo "WARN: autorelabel marker still present; running fixfiles restore"
         fixfiles -F restore / || true
         rm -f /.autorelabel
     fi
-    echo "===== after MLS permissive boot ====="
-    sestatus || true
+    sestatus
     findmnt / /home || true
+    echo "===== BEFORE fix: trigger udev systemd-run ====="
+    trigger_udev_systemd_run || true
+    echo "===== ausearch BEFORE fix ====="
+    ausearch -m avc,user_avc,selinux_err -i --input-logs -ts recent 2>/dev/null | \
+        grep -E 'udev_t|systemd-run|service' | tail -40 || echo '(none)'
+    echo "===== install fix ====="
     install_fix_module
-    # Exercise udev LVM activation path while still permissive
-    for pv in $(pvs --noheadings -o pv_name); do
-        udevadm trigger --action=add --sysname-match="$(basename "$pv")" || \
-            udevadm trigger --action=add "$pv" || true
-    done
-    udevadm settle -t 60 || true
+    echo "===== AFTER fix: trigger udev systemd-run ====="
+    # fresh stamp for ausearch
     sleep 2
-    echo "===== ausearch after fix (permissive) ====="
-    ausearch -m avc,user_avc,selinux_err -i --input-logs -ts boot 2>/dev/null | \
-        grep -E 'udev_t.*service|comm=systemd-run|init_t:service' || echo 'NO udev/systemd-run service AVC'
+    BEFORE_TS=$(date +%T)
+    trigger_udev_systemd_run
+    echo "===== ausearch AFTER fix (since $BEFORE_TS) ====="
+    set +e
+    ausearch -m avc,user_avc,selinux_err -i --input-logs -ts "$BEFORE_TS" >/tmp/avc-after.txt 2>/dev/null
+    ar=$?
+    set -e
+    if grep -E 'scontext=.*:udev_t:.*tcontext=.*:init_t:.*service|comm=systemd-run' /tmp/avc-after.txt; then
+        echo "FAIL: AVC still present after fix" >&2
+        cat /tmp/avc-after.txt >&2
+        exit 1
+    fi
+    echo "PASS: no udev_t/systemd-run service AVC after fix"
+    if [ "$ar" -eq 1 ]; then
+        echo "PASS: ausearch found no AVC/SELINUX_ERR in window"
+    else
+        echo "===== other AVCs in window (informational) ====="
+        grep 'avc:  denied' /tmp/avc-after.txt | head -20 || true
+    fi
     sed -i 's/^SELINUX=.*/SELINUX=enforcing/' /etc/selinux/config
     grep -E '^(SELINUX|SELINUXTYPE)=' /etc/selinux/config
     tmt-reboot -t 1200
     ;;
 *)
-    echo "===== enforcing MLS ready ====="
-    [ "$(getenforce)" = Enforcing ] || { echo "FAIL: not enforcing"; exit 1; }
-    sestatus | grep -qi mls || { echo "FAIL: not MLS"; exit 1; }
-    findmnt /home >/dev/null || { echo "FAIL: /home not mounted"; exit 1; }
-    echo "PASS: enforcing MLS with /home mounted"
+    sestatus
+    getenforce | grep -qx Enforcing
+    sestatus | grep -qi mls
+    if findmnt /home >/dev/null 2>&1; then
+        findmnt /home
+    fi
+    echo "===== journal lvm/udev/home ====="
+    journalctl -b -o short-precise --no-pager | \
+        grep -E 'systemd-run|vgchange|home.mount|Timed out waiting|lvm-activate|mls-udev-transient' | tail -80 || true
+    echo "===== ausearch boot (udev service) ====="
+    set +e
+    ausearch -m avc,user_avc,selinux_err -i --input-logs -ts boot >/tmp/avc-boot.txt 2>/dev/null
+    br=$?
+    set -e
+    if grep -E 'scontext=.*:udev_t:.*tcontext=.*:init_t:.*tclass=service' /tmp/avc-boot.txt; then
+        echo "FAIL: udev_t init_t service AVC on enforcing boot" >&2
+        exit 1
+    fi
+    echo "PASS: no udev_t -> init_t:service AVC on enforcing boot"
+    if [ "$br" -eq 1 ]; then
+        echo "PASS: ausearch found no AVC/SELINUX_ERR since boot"
+    else
+        echo "===== other AVCs since boot (informational) ====="
+        grep 'avc:  denied' /tmp/avc-boot.txt | head -30 || true
+    fi
     ;;
 esac
