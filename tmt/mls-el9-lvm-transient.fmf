@@ -43,6 +43,20 @@ discover:
           echo "===== ausearch excerpt (no match expected) ====="
           ausearch -m user_avc -i --input-logs -ts boot 2>/dev/null | \
             grep -E 'method_start_transient|mac_selinux_filter|udev_t.*init_t' || echo '(none)'
+          echo "===== re-check transient unit works on enforcing ====="
+          unit=mls-udev-verify
+          rm -f /etc/udev/rules.d/99-mls-udev-transient-test.rules
+          printf '%s\n' "ACTION==\"add\", SUBSYSTEM==\"mem\", KERNEL==\"null\", RUN+=\"/usr/bin/systemd-run --no-block --property DefaultDependencies=no --unit $unit /bin/true\"" \
+            >/etc/udev/rules.d/99-mls-udev-transient-test.rules
+          udevadm control --reload
+          udevadm trigger --action=add --subsystem-match=mem --sysname-match=null
+          udevadm settle -t 30 || true
+          sleep 2
+          systemctl show -p Result "$unit.service" | tee /tmp/verify-unit.txt
+          grep -q Result=success /tmp/verify-unit.txt
+          rm -f /etc/udev/rules.d/99-mls-udev-transient-test.rules
+          udevadm control --reload
+          echo "PASS: enforcing udev→systemd-run works without staff→sysadm workaround"
           if [ "${rc:-1}" -eq 1 ]; then
             echo "PASS: ausearch found no AVC/SELINUX_ERR since boot"
           else

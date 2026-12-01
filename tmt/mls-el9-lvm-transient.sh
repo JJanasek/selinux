@@ -188,5 +188,54 @@ case "$reboot_count" in
         echo "===== other AVCs since boot (informational) ====="
         grep 'avc:  denied' /tmp/avc-boot.txt | head -30 || true
     fi
+
+    echo "===== enforcing re-trigger udev systemd-run (no staff workaround) ====="
+    sleep 1
+    BEFORE_TS=$(date +%T)
+    trigger_udev_systemd_run
+    systemctl show -p ActiveState -p Result -p ExecMainStatus mls-udev-transient-test.service | tee /tmp/unit-show.txt
+    grep -q 'Result=success' /tmp/unit-show.txt
+    set +e
+    ausearch -m avc,user_avc,selinux_err -i --input-logs -ts "$BEFORE_TS" >/tmp/avc-enf-trig.txt 2>/dev/null
+    set -e
+    if grep -E 'method_start_transient|mac_selinux_filter' /tmp/avc-enf-trig.txt; then
+        echo "FAIL: transient-unit AVC after fix on enforcing" >&2
+        exit 1
+    fi
+    echo "PASS: enforcing systemd-run via udev works without sysadm newrole workaround"
+
+    echo "===== staff_t exercise (ticket reporter context; not the mount root cause) ====="
+    # Mirror staff_r admin session from the bug report; capture AVCs separately.
+    STAFF_CTX='staff_u:staff_r:staff_t:s0-s15:c0.c1023'
+    sleep 1
+    STAFF_TS=$(date +%T)
+    set +e
+    runcon "$STAFF_CTX" -- id -Z
+    # same tools called out in the staff_t AVC dump from the ticket
+    runcon "$STAFF_CTX" -- bash -c 'fixfiles -F onboot >/tmp/staff-fixfiles.out 2>&1; echo fixfiles_rc=$?'
+    runcon "$STAFF_CTX" -- bash -c 'setfiles -v -n -q /etc/selinux/mls/contexts/files/file_contexts /var/log/audit >/tmp/staff-setfiles.out 2>&1; echo setfiles_rc=$?'
+    runcon "$STAFF_CTX" -- bash -c 'semodule -l >/tmp/staff-semodule.out 2>&1; echo semodule_rc=$?'
+    set -e
+    echo "----- staff tool output (informational) -----"
+    cat /tmp/staff-fixfiles.out 2>/dev/null | tail -20 || true
+    cat /tmp/staff-setfiles.out 2>/dev/null | tail -20 || true
+    echo "----- staff_t / genhomedircon / setfiles / fixfiles AVCs since $STAFF_TS -----"
+    set +e
+    ausearch -m avc,user_avc,selinux_err -i --input-logs -ts "$STAFF_TS" >/tmp/avc-staff.txt 2>/dev/null
+    set -e
+    grep -E 'staff_t|genhomedircon|setfiles|fixfiles|semanage_store_t|selinux_config_t|seusers|\.autorelabel' \
+        /tmp/avc-staff.txt | head -60 || echo '(none)'
+    echo "----- confirm udev transient path still clean after staff exercise -----"
+    sleep 1
+    AFTER_STAFF_TS=$(date +%T)
+    trigger_udev_systemd_run
+    set +e
+    ausearch -m avc,user_avc,selinux_err -i --input-logs -ts "$AFTER_STAFF_TS" >/tmp/avc-after-staff.txt 2>/dev/null
+    set -e
+    if grep -E 'method_start_transient|mac_selinux_filter' /tmp/avc-after-staff.txt; then
+        echo "FAIL: udev transient AVC after staff exercise" >&2
+        exit 1
+    fi
+    echo "PASS: udev LVM-autoactivation path still OK under enforcing with staff_t noise separate"
     ;;
 esac
