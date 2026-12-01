@@ -35,14 +35,14 @@ discover:
           ausearch -m avc,user_avc,selinux_err -i --input-logs -ts boot >/tmp/avc-boot.txt 2>/dev/null
           rc=$?
           set -e
-          if grep -E 'method_start_transient|scontext=.*:udev_t:.*tcontext=.*:init_t:.*tclass=system' /tmp/avc-boot.txt; then
+          if grep -E 'method_start_transient|mac_selinux_filter|scontext=.*:udev_t:.*tcontext=.*:init_t:.*tclass=system' /tmp/avc-boot.txt; then
             echo "FAIL: found udev/systemd-run/init system AVC" >&2
             exit 1
           fi
-          echo "PASS: no udev_t -> init_t:system / method_start_transient AVC"
+          echo "PASS: no udev_t -> init_t:system start/status AVC"
           echo "===== ausearch excerpt (no match expected) ====="
           ausearch -m user_avc -i --input-logs -ts boot 2>/dev/null | \
-            grep -E 'method_start_transient|udev_t' || echo '(none)'
+            grep -E 'method_start_transient|mac_selinux_filter|udev_t.*init_t' || echo '(none)'
           if [ "${rc:-1}" -eq 1 ]; then
             echo "PASS: ausearch found no AVC/SELINUX_ERR since boot"
           else
