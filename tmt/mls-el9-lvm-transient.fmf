@@ -1,0 +1,47 @@
+summary: EL9 MLS separate /home + udev systemd-run transient unit
+description: |
+  On CentOS Stream 9 / EL9: ensure a separate /home LV, switch to MLS,
+  install a local module allowing udev_t to start init transient units
+  (systemd-run ... vgchange), reboot enforcing, then verify /home is
+  mounted and ausearch has no udev_t -> init_t:service denial.
+
+prepare:
+  - name: MLS separate home + transient unit fix
+    how: shell
+    script: $TMT_TREE/tmt/mls-el9-lvm-transient.sh
+
+discover:
+  - name: verify
+    how: shell
+    tests:
+      - name: /verify/home-mounted
+        duration: 5m
+        test: |
+          set -euo pipefail
+          sestatus
+          findmnt /home
+          echo "===== journal (lvm/udev/home) ====="
+          journalctl -b -o short-precise --no-pager | \
+            grep -E 'systemd-run|vgchange|home.mount|Timed out waiting|lvm-activate|Failed.*udev' | tail -60 || true
+          echo "===== ausearch udev_t/init_t service ====="
+          set +e
+          ausearch -m avc,user_avc,selinux_err -i --input-logs -ts boot 2>/dev/null | \
+            tee /tmp/avc-boot.txt | \
+            grep -E 'udev_t.*init_t|init_t:service|comm=systemd-run' 
+          rc=${PIPESTATUS[0]}
+          greprc=${PIPESTATUS[2]}
+          set -e
+          if [ "${greprc:-1}" -eq 0 ]; then
+            echo "FAIL: found udev/systemd-run/init service AVC" >&2
+            exit 1
+          fi
+          echo "PASS: no udev_t -> init_t:service / systemd-run AVC"
+          if [ "${rc:-1}" -eq 1 ]; then
+            echo "PASS: ausearch found no AVC/SELINUX_ERR since boot"
+          else
+            echo "===== other AVCs (informational) ====="
+            grep 'avc:  denied' /tmp/avc-boot.txt | head -30 || true
+          fi
+
+execute:
+  how: tmt
