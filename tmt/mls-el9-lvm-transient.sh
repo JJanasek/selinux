@@ -17,7 +17,7 @@ gen_require(`
 	type init_t;
 ')
 
-allow udev_t init_t:service start;
+allow udev_t init_t:system start;
 TE
     make -C "$tmp" -f /usr/share/selinux/devel/Makefile "$FIX_MOD.pp"
     semodule -i "$tmp/$FIX_MOD.pp"
@@ -133,7 +133,7 @@ case "$reboot_count" in
     trigger_udev_systemd_run || true
     echo "===== ausearch BEFORE fix ====="
     ausearch -m avc,user_avc,selinux_err -i --input-logs -ts recent 2>/dev/null | \
-        grep -E 'udev_t|systemd-run|service' | tail -40 || echo '(none)'
+        grep -E 'udev_t|systemd-run|tclass=system|method_start_transient' | tail -40 || echo '(none)'
     echo "===== install fix ====="
     install_fix_module
     echo "===== AFTER fix: trigger udev systemd-run ====="
@@ -146,12 +146,12 @@ case "$reboot_count" in
     ausearch -m avc,user_avc,selinux_err -i --input-logs -ts "$BEFORE_TS" >/tmp/avc-after.txt 2>/dev/null
     ar=$?
     set -e
-    if grep -E 'scontext=.*:udev_t:.*tcontext=.*:init_t:.*service|comm=systemd-run' /tmp/avc-after.txt; then
+    if grep -E 'scontext=.*:udev_t:.*tcontext=.*:init_t:.*tclass=system|method_start_transient|comm="?systemd-run"?' /tmp/avc-after.txt; then
         echo "FAIL: AVC still present after fix" >&2
         cat /tmp/avc-after.txt >&2
         exit 1
     fi
-    echo "PASS: no udev_t/systemd-run service AVC after fix"
+    echo "PASS: no udev_t/systemd-run system AVC after fix"
     if [ "$ar" -eq 1 ]; then
         echo "PASS: ausearch found no AVC/SELINUX_ERR in window"
     else
@@ -172,16 +172,16 @@ case "$reboot_count" in
     echo "===== journal lvm/udev/home ====="
     journalctl -b -o short-precise --no-pager | \
         grep -E 'systemd-run|vgchange|home.mount|Timed out waiting|lvm-activate|mls-udev-transient' | tail -80 || true
-    echo "===== ausearch boot (udev service) ====="
+    echo "===== ausearch boot (udev system start) ====="
     set +e
     ausearch -m avc,user_avc,selinux_err -i --input-logs -ts boot >/tmp/avc-boot.txt 2>/dev/null
     br=$?
     set -e
-    if grep -E 'scontext=.*:udev_t:.*tcontext=.*:init_t:.*tclass=service' /tmp/avc-boot.txt; then
-        echo "FAIL: udev_t init_t service AVC on enforcing boot" >&2
+    if grep -E 'scontext=.*:udev_t:.*tcontext=.*:init_t:.*tclass=system|method_start_transient' /tmp/avc-boot.txt; then
+        echo "FAIL: udev_t init_t system AVC on enforcing boot" >&2
         exit 1
     fi
-    echo "PASS: no udev_t -> init_t:service AVC on enforcing boot"
+    echo "PASS: no udev_t -> init_t:system AVC on enforcing boot"
     if [ "$br" -eq 1 ]; then
         echo "PASS: ausearch found no AVC/SELINUX_ERR since boot"
     else

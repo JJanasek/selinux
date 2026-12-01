@@ -1,9 +1,10 @@
 summary: EL9 MLS separate /home + udev systemd-run transient unit
 description: |
   On CentOS Stream 9 / EL9: ensure a separate /home LV, switch to MLS,
-  install a local module allowing udev_t to start init transient units
-  (systemd-run ... vgchange), reboot enforcing, then verify /home is
-  mounted and ausearch has no udev_t -> init_t:service denial.
+  install a local module allowing udev_t init_t:system start
+  (systemd-run ... vgchange / method_start_transient_unit), reboot
+  enforcing, then verify /home is mounted and ausearch has no
+  udev_t -> init_t:system denial.
 
 prepare:
   - name: MLS separate home + transient unit fix
@@ -23,19 +24,19 @@ discover:
           echo "===== journal (lvm/udev/home) ====="
           journalctl -b -o short-precise --no-pager | \
             grep -E 'systemd-run|vgchange|home.mount|Timed out waiting|lvm-activate|Failed.*udev' | tail -60 || true
-          echo "===== ausearch udev_t/init_t service ====="
+          echo "===== ausearch udev_t/init_t system ====="
           set +e
           ausearch -m avc,user_avc,selinux_err -i --input-logs -ts boot 2>/dev/null | \
             tee /tmp/avc-boot.txt | \
-            grep -E 'udev_t.*init_t|init_t:service|comm=systemd-run' 
+            grep -E 'udev_t.*init_t|method_start_transient|comm=systemd-run'
           rc=${PIPESTATUS[0]}
           greprc=${PIPESTATUS[2]}
           set -e
           if [ "${greprc:-1}" -eq 0 ]; then
-            echo "FAIL: found udev/systemd-run/init service AVC" >&2
+            echo "FAIL: found udev/systemd-run/init system AVC" >&2
             exit 1
           fi
-          echo "PASS: no udev_t -> init_t:service / systemd-run AVC"
+          echo "PASS: no udev_t -> init_t:system / systemd-run AVC"
           if [ "${rc:-1}" -eq 1 ]; then
             echo "PASS: ausearch found no AVC/SELINUX_ERR since boot"
           else
