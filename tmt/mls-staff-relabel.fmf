@@ -1,0 +1,35 @@
+summary: MLS relabel ops as staff_t vs sysadm_t
+description: |
+  The bug report's genhomedircon / setfiles / fixfiles AVCs all came from a
+  root:staff_r:staff_t session and were all permissive=1, so their enforcing
+  behaviour is unknown. This plan logs in over ssh as a staff_u-mapped user,
+  so sshd establishes the context through pam_selinux, and runs the same
+  operations in both staff_t and sysadm_t under MLS enforcing.
+
+  A non-zero staff_t result with a zero sysadm_t result means the documented
+  "switch to sysadm_r before relabelling" procedure is the answer and no
+  policy change is needed. Both failing would indicate a real gap.
+
+  Separate from the mount failure, which is caused by udev being unable to
+  start the LVM autoactivation transient unit.
+
+prepare:
+  - name: MLS staff relabel probe
+    how: shell
+    script: $TMT_TREE/tmt/mls-staff-relabel.sh
+
+discover:
+  - name: verify
+    how: shell
+    tests:
+      - name: /verify/enforcing-mls
+        duration: 5m
+        test: |
+          set -eux
+          sestatus
+          getenforce | grep -qx Enforcing
+          sestatus | grep -qi mls
+          semanage login -l
+
+execute:
+  how: tmt
