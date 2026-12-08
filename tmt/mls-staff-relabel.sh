@@ -13,7 +13,6 @@
 set -eo pipefail
 
 reboot_count="${TMT_REBOOT_COUNT:-0}"
-STAFF_USER=mlsstaff
 KEY=/root/.ssh/mls_staff_key
 
 # shellcheck source=/dev/null
@@ -21,26 +20,37 @@ source "$TMT_TREE/tmt/prepare_for_mls.sh"
 
 die() { echo "FAIL: $*" >&2; exit 1; }
 
-create_staff_user() {
+setup_ssh() {
     # selinux-policy-mls must exist before prepare_for_mls_configure runs
     # semanage against SELINUXTYPE=mls, or the store cannot be accessed
     dnf install -y selinux-policy-mls policycoreutils-python-utils audit \
         openssh-clients openssh-server
-    id "$STAFF_USER" >/dev/null 2>&1 || useradd -m "$STAFF_USER"
-    semanage login -a -s staff_u "$STAFF_USER" 2>/dev/null \
-        || semanage login -m -s staff_u "$STAFF_USER"
     mkdir -p /root/.ssh
     [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N '' -f "$KEY"
-    install -d -m 700 -o "$STAFF_USER" -g "$STAFF_USER" "/home/$STAFF_USER/.ssh"
-    install -m 600 -o "$STAFF_USER" -g "$STAFF_USER" \
-        "$KEY.pub" "/home/$STAFF_USER/.ssh/authorized_keys"
+    touch /root/.ssh/authorized_keys
+    grep -qf "$KEY.pub" /root/.ssh/authorized_keys \
+        || cat "$KEY.pub" >>/root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
     systemctl enable --now sshd
-    semanage login -l
+}
+
+# The report's context is root:staff_r:staff_t -- uid 0 AND staff_t. An
+# unprivileged account will not do: DAC refuses /var/log/audit before SELinux
+# is consulted. Map root to staff_u in the MLS store, which only exists after
+# the switch, then log in over ssh so sshd sets the context via pam_selinux.
+staff_login_on() {
+    semanage login -m -s staff_u root
+    trap staff_login_off EXIT
+}
+
+staff_login_off() {
+    trap - EXIT
+    semanage login -m -s sysadm_u root || true
 }
 
 as_staff() {
     ssh -q -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -i "$KEY" "$STAFF_USER@localhost" "$@"
+        -i "$KEY" root@localhost "$@"
 }
 
 # Run one operation in both domains and record the outcome + any denials.
@@ -76,7 +86,7 @@ probe() {
 
 case "$reboot_count" in
 0)
-    create_staff_user
+    setup_ssh
     prepare_for_mls_configure
     prepare_for_mls_reboot
     ;;
@@ -95,10 +105,15 @@ case "$reboot_count" in
     sestatus | grep -qi mls || die "not MLS"
 
     echo "===== session contexts ====="
-    echo "root session: $(id -Z)"
-    echo "staff session: $(as_staff 'id -Z' 2>&1 || echo 'SSH FAILED')"
-
-    as_staff 'id -Z' >/dev/null 2>&1 || die "cannot get a staff_t session over ssh"
+    echo "tmt root session: $(id -Z)"
+    staff_login_on
+    semanage login -l
+    staff_ctx=$(as_staff 'id -Z' 2>&1 || echo 'SSH FAILED')
+    echo "staff ssh session: $staff_ctx"
+    case "$staff_ctx" in
+        *staff_r:staff_t*) ;;
+        *) staff_login_off; die "got '$staff_ctx', not staff_t -- probe invalid" ;;
+    esac
 
     rm -f /.autorelabel
     probe "fixfiles-onboot" 'fixfiles -F onboot'
@@ -112,6 +127,7 @@ case "$reboot_count" in
     probe "semanage-genhomedircon" 'semodule -B'
 
     rm -f /.autorelabel
+    staff_login_off
     echo
     echo "##### SUMMARY #####"
     echo "Compare RESULT lines above: a non-zero staff_t rc with a zero sysadm_t rc"
