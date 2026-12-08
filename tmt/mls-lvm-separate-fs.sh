@@ -29,8 +29,9 @@ die() { echo "FAIL: $*" >&2; exit 1; }
 # fix under test -- kept in its own module so the results stay unambiguous.
 install_harness_module() {
     build_module mls_lvm_harness '
-allow fsadm_t loop_control_device_t:chr_file { read write };
-' 'type fsadm_t; type loop_control_device_t;'
+allow fsadm_t loop_control_device_t:chr_file rw_chr_file_perms;
+allow fsadm_t var_lib_t:file rw_file_perms;
+' 'type fsadm_t; type loop_control_device_t; type var_lib_t;'
 }
 
 # The rule from selinux-policy PR #3552.
