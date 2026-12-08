@@ -1,8 +1,12 @@
 #!/bin/bash
-# MLS + separate /home on LVM: exercise the LVM autoactivation chain
+# MLS + separate /home and /var on LVM: exercise the LVM autoactivation chain
 #
 #   udev -> systemd-run (transient unit) -> vgchange -aay (lvm_t)
-#        -> dm device -> dev-mapper-*.device -> /home mount
+#        -> dm device -> dev-mapper-*.device -> /home and /var mounts
+#
+# vg_mls carries /home and /var and is only exercised at boot, because neither
+# can be unmounted on a live system. vg_mls_rt carries a throwaway mountpoint
+# so the same chain can also be driven at runtime, independent of boot order.
 #
 # TF's public CentOS pool gives one disk fully used by an unshrinkable XFS
 # root, and Artemis rejects a two-disk request, so the PV is loop-backed. The
@@ -16,8 +20,10 @@
 set -eo pipefail
 
 reboot_count="${TMT_REBOOT_COUNT:-0}"
-VG=vg_mls
+VG=vg_mls           # /home + /var: mounted at boot, never torn down
+VG_RT=vg_mls_rt     # /srv/mls_data: torn down and re-activated at runtime
 IMG=/mls-pv.img
+IMG_RT=/mls-pv-rt.img
 
 # shellcheck source=/dev/null
 source "$TMT_TREE/tmt/prepare_for_mls.sh"
@@ -28,10 +34,14 @@ die() { echo "FAIL: $*" >&2; exit 1; }
 # under MLS, which would stop the loop PV from ever appearing. Not part of the
 # fix under test -- kept in its own module so the results stay unambiguous.
 install_harness_module() {
-    build_module mls_lvm_harness '
+    local t
+    t=$(ls -Z "$IMG" | awk '{print $1}' | cut -d: -f3)
+    [ -n "$t" ] || die "could not read the type of $IMG"
+    echo "backing image type: $t"
+    build_module mls_lvm_harness "
 allow fsadm_t loop_control_device_t:chr_file rw_chr_file_perms;
-allow fsadm_t var_lib_t:file rw_file_perms;
-' 'type fsadm_t; type loop_control_device_t; type var_lib_t;'
+allow fsadm_t $t:file rw_file_perms;
+" "type fsadm_t; type loop_control_device_t; type $t;"
 }
 
 # The rule from selinux-policy PR #3552.
@@ -55,32 +65,30 @@ build_module() {
 }
 
 setup_loop_lvm() {
-    dnf install -y lvm2 xfsprogs util-linux
+    dnf install -y lvm2 xfsprogs util-linux rsync
     # losetup -f needs the loop module; at early boot nothing else loads it
     echo loop >/etc/modules-load.d/mls-loop.conf
     modprobe loop
-    truncate -s 8G "$IMG"
-    local dev
+    truncate -s 10G "$IMG"
+    truncate -s 2G "$IMG_RT"
+    local dev dev_rt
     dev=$(losetup -f --show "$IMG") || die "losetup failed"
-    pvcreate -y -ff "$dev"
+    dev_rt=$(losetup -f --show "$IMG_RT") || die "losetup failed"
+
+    pvcreate -y -ff "$dev" "$dev_rt"
     vgcreate "$VG" "$dev"
+    vgcreate "$VG_RT" "$dev_rt"
     lvcreate -y -L 2G -n home "$VG"
-    lvcreate -y -L 3G -n var "$VG"
+    lvcreate -y -L 6G -n var "$VG"
+    lvcreate -y -L 1G -n data "$VG_RT"
     mkfs.xfs -f "/dev/$VG/home"
     mkfs.xfs -f "/dev/$VG/var"
-
-    local m
-    for m in home var; do
-        mkdir -p "/mnt/new_$m"
-        mount "/dev/$VG/$m" "/mnt/new_$m"
-        cp -a "/$m/." "/mnt/new_$m/" 2>/dev/null || true
-        sync
-        umount "/mnt/new_$m"
-    done
+    mkfs.xfs -f "/dev/$VG_RT/data"
+    mkdir -p /srv/mls_data
 
     cat >/etc/systemd/system/mls-loop-pv.service <<EOF
 [Unit]
-Description=MLS test loop-backed PV
+Description=MLS test loop-backed PVs
 DefaultDependencies=no
 After=systemd-udevd.service
 Before=local-fs-pre.target
@@ -89,6 +97,7 @@ Before=local-fs-pre.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/losetup -f --show $IMG
+ExecStart=/usr/sbin/losetup -f --show $IMG_RT
 
 [Install]
 WantedBy=local-fs-pre.target
@@ -96,27 +105,45 @@ EOF
     systemctl enable mls-loop-pv.service
 
     # nofail: show the reported symptom without stranding the guest
-    for m in home var; do
-        grep -q "^/dev/mapper/$VG-$m " /etc/fstab || echo \
-          "/dev/mapper/$VG-$m /$m xfs defaults,nofail,x-systemd.device-timeout=45s 0 2" >>/etc/fstab
-    done
+    local opts="defaults,nofail,x-systemd.device-timeout=45s 0 2"
+    {
+        echo "/dev/mapper/$VG-home /home xfs $opts"
+        echo "/dev/mapper/$VG-var /var xfs $opts"
+        echo "/dev/mapper/$VG_RT-data /srv/mls_data xfs $opts"
+    } >>/etc/fstab
     cat /etc/fstab
     lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT
 }
 
+# Must run as late as possible: everything between this and the reboot that
+# writes under /var (notably the MLS store in /var/lib/selinux) would
+# otherwise be left behind on the root filesystem and shadowed by the LV.
+sync_fs_to_lv() {
+    dnf clean all || true
+    local m
+    for m in home var; do
+        mkdir -p "/mnt/new_$m"
+        mount "/dev/$VG/$m" "/mnt/new_$m"
+        # -x: do not descend into other mounts; sockets are skipped with a
+        # warning, hence the tolerated non-zero exit
+        rsync -aAXx "/$m/" "/mnt/new_$m/" || true
+        sync
+        df -h "/mnt/new_$m"
+        umount "/mnt/new_$m"
+    done
+}
+
 # Drive the chain the way a hotplugged PV would, independent of boot ordering.
 retrigger() {
-    umount /home 2>/dev/null || true
-    umount /var 2>/dev/null || true
-    vgchange -an "$VG" || true
-    losetup -D || true
+    umount /srv/mls_data 2>/dev/null || true
+    vgchange -an "$VG_RT" || true
+    losetup -d "$(losetup -j "$IMG_RT" -O NAME -n | tr -d ' ')" 2>/dev/null || true
     sleep 2
-    losetup -f --show "$IMG"
+    losetup -f --show "$IMG_RT"
     udevadm settle -t 60 || true
     sleep 5
     systemctl daemon-reload
-    mount /home 2>/dev/null || true
-    mount /var 2>/dev/null || true
+    mount /srv/mls_data 2>/dev/null || true
     lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT
     dmsetup ls || true
     systemctl list-units --all --no-pager --no-legend 'lvm-activate*' || true
@@ -133,21 +160,25 @@ dump_avcs() {
 dump_journal() {
     echo "===== journal: lvm / dm / mount ====="
     journalctl -b -o short-precise --no-pager | grep -E \
-      'systemd-run|vgchange|lvm-activate|dev-mapper|home\.mount|Timed out waiting|Dependency failed|mls-loop-pv' \
+      'systemd-run|vgchange|lvm-activate|dev-mapper|\.mount|Timed out waiting|Dependency failed|mls-loop-pv' \
       | tail -60 || true
 }
 
-# Both /home and /var must come from the VG, as in the report.
-fs_on_lv() {
-    local m
-    for m in /home /var; do
-        findmnt -n -o SOURCE "$m" 2>/dev/null | grep -qE "^/dev/(mapper/$VG-|$VG/)" || return 1
-    done
+on_lv() {
+    findmnt -n -o SOURCE "$1" 2>/dev/null | grep -qE "^/dev/(mapper/$2-|$2/)"
 }
 
+# The report names both /home and /var; both must come up at boot.
+boot_fs_on_lv() { on_lv /home "$VG" && on_lv /var "$VG"; }
+rt_fs_on_lv()   { on_lv /srv/mls_data "$VG_RT"; }
+
 report_mounts() {
-    echo "$1: /home = $(findmnt -n -o SOURCE /home 2>/dev/null || echo NONE)" \
-         "| /var = $(findmnt -n -o SOURCE /var 2>/dev/null || echo NONE)"
+    local m
+    echo -n "$1:"
+    for m in /home /var /srv/mls_data; do
+        echo -n " $m = $(findmnt -n -o SOURCE "$m" 2>/dev/null || echo NONE)"
+    done
+    echo
 }
 
 case "$reboot_count" in
@@ -160,6 +191,7 @@ case "$reboot_count" in
     dnf install -y selinux-policy-mls selinux-policy-devel policycoreutils-python-utils audit
     setup_loop_lvm
     prepare_for_mls_configure
+    sync_fs_to_lv
     prepare_for_mls_reboot
     ;;
 1)
@@ -190,24 +222,25 @@ case "$reboot_count" in
     sestatus | grep -qi mls || die "not MLS"
     dump_journal
 
-    boot_ok=NO; if fs_on_lv; then boot_ok=YES; fi
+    boot_ok=NO; if boot_fs_on_lv; then boot_ok=YES; fi
     report_mounts "enforcing boot"
     dump_avcs enforcing-boot boot
 
     ts=$(date +%T); sleep 1
     retrigger
-    rt_ok=NO; if fs_on_lv; then rt_ok=YES; fi
+    rt_ok=NO; if rt_fs_on_lv; then rt_ok=YES; fi
     report_mounts "enforcing retrigger"
     dump_avcs enforcing-retrigger "$ts"
 
     echo "##### SUMMARY #####"
     echo "udev fix applied: ${WITH_UDEV_FIX:-1}"
-    echo "enforcing boot mount: $boot_ok"
-    echo "enforcing runtime autoactivation: $rt_ok"
+    echo "enforcing boot mount (/home + /var): $boot_ok"
+    echo "enforcing runtime autoactivation (/srv/mls_data): $rt_ok"
     journalctl -b --no-pager | grep -qE 'Timed out waiting for device' \
         && echo "device timeout: PRESENT" || echo "device timeout: absent"
 
+    [ "$boot_ok" = YES ] || die "/home or /var did not mount from LVM under MLS enforcing"
     [ "$rt_ok" = YES ] || die "LVM autoactivation chain still broken under MLS enforcing"
-    echo "PASS: MLS enforcing, LVM autoactivation with /home and /var on LVs"
+    echo "PASS: MLS enforcing, /home and /var mounted at boot, autoactivation works"
     ;;
 esac
