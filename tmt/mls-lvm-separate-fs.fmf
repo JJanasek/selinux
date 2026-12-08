@@ -28,8 +28,7 @@ discover:
           getenforce | grep -qx Enforcing
           sestatus | grep -qi mls
           lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT
-          findmnt /home
-          for m in /home /srv/mls_data; do
+          for m in /home /var; do
             findmnt -n -o SOURCE "$m" | grep -qE "^/dev/(mapper/$VG-|$VG/)" \
               || { echo "FAIL: $m not on $VG" >&2; exit 1; }
           done
