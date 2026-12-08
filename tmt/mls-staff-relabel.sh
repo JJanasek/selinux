@@ -22,7 +22,10 @@ source "$TMT_TREE/tmt/prepare_for_mls.sh"
 die() { echo "FAIL: $*" >&2; exit 1; }
 
 create_staff_user() {
-    dnf install -y policycoreutils-python-utils audit openssh-clients openssh-server
+    # selinux-policy-mls must exist before prepare_for_mls_configure runs
+    # semanage against SELINUXTYPE=mls, or the store cannot be accessed
+    dnf install -y selinux-policy-mls policycoreutils-python-utils audit \
+        openssh-clients openssh-server
     id "$STAFF_USER" >/dev/null 2>&1 || useradd -m "$STAFF_USER"
     semanage login -a -s staff_u "$STAFF_USER" 2>/dev/null \
         || semanage login -m -s staff_u "$STAFF_USER"
