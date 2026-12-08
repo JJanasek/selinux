@@ -17,6 +17,12 @@
 #   COPR_REPO             test a real selinux-policy build instead of the
 #                         distro one (see mls-copr-prepare.sh)
 #   WITH_UDEV_FIX=0       skip the PR #3552 rule, to confirm the chain fails
+#   BOOT_FS_ON_LV=0       leave /home and /var on the root filesystem and
+#                         exercise only the runtime VG. A control run with
+#                         /var on an LV loses its /var and goes unreachable,
+#                         which is the reported symptom but tells you nothing
+#                         about why; this keeps the guest alive so the denial
+#                         and the empty mount can be read off directly.
 set -eo pipefail
 
 reboot_count="${TMT_REBOOT_COUNT:-0}"
@@ -132,8 +138,10 @@ EOF
     # nofail: show the reported symptom without stranding the guest
     local opts="defaults,nofail,x-systemd.device-timeout=45s 0 2"
     {
-        echo "/dev/mapper/$VG-home /home xfs $opts"
-        echo "/dev/mapper/$VG-var /var xfs $opts"
+        if [ "${BOOT_FS_ON_LV:-1}" = 1 ]; then
+            echo "/dev/mapper/$VG-home /home xfs $opts"
+            echo "/dev/mapper/$VG-var /var xfs $opts"
+        fi
         echo "/dev/mapper/$VG_RT-data /srv/mls_data xfs $opts"
     } >>/etc/fstab
     cat /etc/fstab
@@ -144,6 +152,7 @@ EOF
 # writes under /var (notably the MLS store in /var/lib/selinux) would
 # otherwise be left behind on the root filesystem and shadowed by the LV.
 sync_fs_to_lv() {
+    [ "${BOOT_FS_ON_LV:-1}" = 1 ] || return 0
     dnf clean all || true
     local m
     for m in home var; do
@@ -194,7 +203,10 @@ on_lv() {
 }
 
 # The report names both /home and /var; both must come up at boot.
-boot_fs_on_lv() { on_lv /home "$VG" && on_lv /var "$VG"; }
+boot_fs_on_lv() {
+    [ "${BOOT_FS_ON_LV:-1}" = 1 ] || return 0
+    on_lv /home "$VG" && on_lv /var "$VG"
+}
 rt_fs_on_lv()   { on_lv /srv/mls_data "$VG_RT"; }
 
 report_mounts() {
@@ -264,6 +276,7 @@ case "$reboot_count" in
 
     echo "##### SUMMARY #####"
     echo "udev fix applied: ${WITH_UDEV_FIX:-1}"
+    echo "/home + /var on LVs: ${BOOT_FS_ON_LV:-1}"
     echo "enforcing boot mount (/home + /var): $boot_ok"
     echo "enforcing runtime autoactivation (/srv/mls_data): $rt_ok"
     journalctl -b --no-pager | grep -qE 'Timed out waiting for device' \

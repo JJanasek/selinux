@@ -28,10 +28,14 @@ discover:
           getenforce | grep -qx Enforcing
           sestatus | grep -qi mls
           lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT
-          for m in /home /var; do
-            findmnt -n -o SOURCE "$m" | grep -qE "^/dev/(mapper/$VG-|$VG/)" \
-              || { echo "FAIL: $m not on $VG" >&2; exit 1; }
-          done
+          if [ "${BOOT_FS_ON_LV:-1}" = 1 ]; then
+            for m in /home /var; do
+              findmnt -n -o SOURCE "$m" | grep -qE "^/dev/(mapper/$VG-|$VG/)" \
+                || { echo "FAIL: $m not on $VG" >&2; exit 1; }
+            done
+          fi
+          findmnt -n -o SOURCE /srv/mls_data | grep -q '^/dev/' \
+            || { echo "FAIL: /srv/mls_data not on an LV" >&2; exit 1; }
           echo "===== journal: failures ====="
           journalctl -b -p warning --no-pager | tail -60 || true
           echo "===== residual AVCs since boot ====="
