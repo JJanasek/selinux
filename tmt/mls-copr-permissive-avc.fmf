@@ -8,7 +8,7 @@ description: |
     Does not switch to enforcing and does not run Fedora tier1 tests.
     See /tmt/mls-copr-testsuite for the enforcing + tier1 follow-up.
 
-    Env: COPR_REPO (required); optional COPR_SELINUX_POLICY_MLS_NVR.
+    Env: COPR_REPO (required).
 
 environment:
   MLS_STAY_PERMISSIVE: "1"

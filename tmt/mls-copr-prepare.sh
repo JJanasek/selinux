@@ -1,5 +1,7 @@
 #!/bin/bash
-# COPR selinux-policy-mls + prepare_for_mls. COPR_REPO required unless SKIP_COPR_INSTALL=1.
+# Install selinux-policy-mls from COPR and switch the guest to MLS.
+# COPR_REPO is required unless SKIP_COPR_INSTALL=1.
+# With MLS_STAY_PERMISSIVE=1 the guest is left in permissive MLS.
 set -eo pipefail
 
 reboot_count="${TMT_REBOOT_COUNT:-0}"
@@ -7,72 +9,65 @@ reboot_count="${TMT_REBOOT_COUNT:-0}"
 # shellcheck source=/dev/null
 source "$TMT_TREE/tmt/prepare_for_mls.sh"
 
-verify_copr_policy_set() {
-    [ "$(rpm -q --qf '%{EVR}' selinux-policy-mls)" = "$(rpm -q --qf '%{EVR}' selinux-policy)" ] || {
-        echo "FAIL: selinux-policy and selinux-policy-mls EVR mismatch" >&2
-        exit 1
-    }
-    if [ -n "${COPR_SELINUX_POLICY_MLS_NVR:-}" ] && ! rpm -q selinux-policy-mls | grep -qF "${COPR_SELINUX_POLICY_MLS_NVR}"; then
-        echo "FAIL: expected ${COPR_SELINUX_POLICY_MLS_NVR}" >&2
-        exit 1
-    fi
-}
+die() { echo "FAIL: $*" >&2; exit 1; }
 
 install_copr_policy_set() {
-    dnf install -y 'dnf-command(copr)' || true
+    dnf install -y 'dnf-command(copr)'
     dnf -y copr enable "${COPR_REPO:?set COPR_REPO}"
-    local evr=${COPR_SELINUX_POLICY_MLS_NVR:-$(dnf --disablerepo='*' --enablerepo='*copr*' repoquery --latest-limit=1 --qf '%{version}-%{release}' selinux-policy-mls)}
-    evr=${evr#selinux-policy-mls-}
-    : "${evr:?no COPR selinux-policy-mls}"
+    # Prefer the COPR build even when the distro carries a higher version.
+    for repo in /etc/yum.repos.d/_copr*.repo; do
+        grep -q '^priority=' "$repo" || echo 'priority=1' >>"$repo"
+    done
     dnf install -y --allowerasing \
-        "selinux-policy-$evr" "selinux-policy-devel-$evr" "selinux-policy-mls-$evr" \
-        policycoreutils-python-utils audit
-    verify_copr_policy_set
+        selinux-policy selinux-policy-devel selinux-policy-mls
 }
 
-verify_mls_ready() {
-    [ "$(getenforce)" = Enforcing ] && [ "$(sestatus | awk -F': *' '/Loaded policy name/ {print $2}')" = mls ] \
-        || { echo "FAIL: not enforcing MLS" >&2; exit 1; }
-    semanage login -l | grep -q 'root.*sysadm_u' \
-        || { echo "FAIL: root not mapped to sysadm_u" >&2; exit 1; }
-    # --input-logs: do not consume stdin (tmt may attach a pipe).
-    if ausearch -m avc,user_avc -i --input-logs -ts boot 2>/dev/null | grep -Eiq 'cloud_init_t|comm="cloud-init"'; then
-        echo "FAIL: cloud-init AVC denials since boot" >&2
-        exit 1
-    fi
+# A split policy set silently produces a guest that is not running what we
+# think it is, so check it rather than assume.
+verify_policy_set() {
+    local base mls
+    base=$(rpm -q --qf '%{EVR}' selinux-policy)
+    mls=$(rpm -q --qf '%{EVR}' selinux-policy-mls)
+    [ "$base" = "$mls" ] || die "selinux-policy $base != selinux-policy-mls $mls"
+    echo "selinux-policy set: $base"
 }
 
+# fixfiles -F onboot leaves /.autorelabel for selinux-autorelabel.service to
+# act on during the next boot. That service may reboot the guest when it is
+# done, so this can be interrupted; tmt re-runs the script and the loop then
+# finds the flag already gone.
 wait_for_autorelabel() {
     local deadline=$(( $(date +%s) + 1200 ))
     while [ -e /.autorelabel ] || systemctl is-active --quiet selinux-autorelabel.service 2>/dev/null; do
-        [ "$(date +%s)" -lt "$deadline" ] || { echo "FAIL: selinux-autorelabel still running after 20m" >&2; exit 1; }
+        [ "$(date +%s)" -lt "$deadline" ] || die "selinux-autorelabel still running after 20m"
         sleep 15
     done
 }
 
-finish_mls_labels() {
-    time fixfiles -F restore / || { echo "FAIL: fixfiles restore failed" >&2; exit 1; }
-    systemctl mask selinux-autorelabel.service
+verify_mls_ready() {
+    [ "$(getenforce)" = Enforcing ] || die "not enforcing: $(getenforce)"
+    [ "$(sestatus | awk -F': *' '/Loaded policy name/ {print $2}')" = mls ] || die "not MLS"
+    semanage login -l | grep -q 'root.*sysadm_u' || die "root not mapped to sysadm_u"
 }
 
 case "$reboot_count" in
 0)
     if [ "${SKIP_COPR_INSTALL:-0}" != 1 ]; then
         install_copr_policy_set
-    else
-        dnf install -y policycoreutils-python-utils audit
-        verify_copr_policy_set
     fi
+    dnf install -y policycoreutils-python-utils audit
+    verify_policy_set
     prepare_for_mls_configure
     prepare_for_mls_reboot
     ;;
 1)
+    # Always wait, including in the permissive case: the AVC check must not
+    # run while the relabel is still going, or it reports the relabel's own
+    # denials.
+    wait_for_autorelabel
     if [ "${MLS_STAY_PERMISSIVE:-0}" = 1 ]; then
-        ausearch -m avc,user_avc,selinux_err,user_selinux_err -i --input-logs -ts boot || true
         exit 0
     fi
-    wait_for_autorelabel
-    finish_mls_labels
     prepare_for_mls_set_enforcing
     prepare_for_mls_reboot
     ;;

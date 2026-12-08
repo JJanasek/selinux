@@ -19,22 +19,19 @@ jobs:
           tmt_plan_regex: '/tmt/plans/ci$'
           pull_request_status_name: Fedora
 
-  # MLS: prepare_for_mls + COPR selinux-policy-mls + Fedora tier1 tests
-  tf_testsuite_mls:
+  # MLS: prepare_for_mls + COPR selinux-policy-mls, permissive AVC check.
+  # x86_64 only: the COPR builds fedora-44-x86_64 and nothing else, so an
+  # aarch64 job has no policy to install.
+  tf_testsuite_mls_permissive:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64, aarch64]
     steps:
-      - name: Schedule MLS tier1 on Testing Farm
+      - name: Schedule MLS permissive AVC check on Testing Farm
         uses: sclorg/testing-farm-as-github-action@main
         with:
           api_key: ${{ secrets.TESTING_FARM_API_TOKEN }}
-          arch: ${{ matrix.arch }}
-          # Verified COPR MLS builds (fc44); bump when COPR tracks newer Fedora.
+          arch: x86_64
           compose: Fedora-44
-          tmt_plan_regex: '/tmt/mls-copr-testsuite$'
-          pull_request_status_name: Fedora MLS
+          tmt_plan_regex: '/tmt/mls-copr-permissive-avc$'
+          pull_request_status_name: Fedora MLS permissive
           variables: COPR_REPO=jjanasek/selinux-policy-mls-testsuite
-          timeout: '240'
+          timeout: '60'

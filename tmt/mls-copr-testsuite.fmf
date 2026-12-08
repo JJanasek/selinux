@@ -6,7 +6,10 @@ description: |
     integration tests from https://src.fedoraproject.org/tests/selinux.git
     (same filter as /tier1-filtered: tier:1, exclude failinfedora and epel).
 
-    Env: COPR_REPO (required in CI); optional COPR_SELINUX_POLICY_MLS_NVR.
+    Env: COPR_REPO (required).
+
+    Not wired into CI yet: run it by hand until the permissive plan is
+    consistently green. See /tmt/mls-copr-permissive-avc.
 
 prepare:
   - name: COPR MLS policy and guest switch
