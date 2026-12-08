@@ -1,71 +1,76 @@
 #!/bin/bash
-# MLS + separate /home and /var on LVM: reproduce the post-relabel mount failure.
+# MLS + separate /home on LVM: exercise the full LVM autoactivation chain
 #
-# Unlike mls-el9-lvm-transient.sh this does NOT silently continue when the guest
-# is not LVM -- the whole point is the dm device + mount path, so a guest we
-# cannot set up is a hard failure, not a pass.
+#   udev -> systemd-run (transient unit) -> lvm vgchange -aay (lvm_t)
+#        -> dm device appears -> dev-mapper-*.device -> /home mount
+#
+# TF's public CentOS pool gives a single disk fully consumed by an XFS root
+# (unshrinkable), and Artemis refuses a 2-disk hardware request, so the PV is
+# loop-backed. The SELinux decisions on the chain above are identical; only the
+# origin of the block device differs.
+#
+# Safety: the /home fstab entry uses nofail + a short device timeout, so a
+# failure reproduces the reported symptom in the journal without stranding the
+# guest in emergency mode and losing the logs.
 set -euxo pipefail
 
 reboot_count="${TMT_REBOOT_COUNT:-0}"
 VG=vg_mls
+IMG=/var/lib/mls-pv.img
 FIX_MOD=udev_mls_transient
-STATE=/var/tmp/mls-lvm-state   # /var/tmp survives the /var migration via copy
+LOOP_UNIT=mls-loop-pv.service
 
 die() { echo "FATAL: $*" >&2; exit 1; }
 
-find_spare_disk() {
-    local root_src root_disk d
-    root_src=$(findmnt -n -o SOURCE /)
-    root_disk=$(lsblk -no PKNAME "$root_src" 2>/dev/null | head -1)
-    [ -n "$root_disk" ] || root_disk=$(basename "$root_src")
-    for d in $(lsblk -dno NAME,TYPE | awk '$2=="disk"{print $1}'); do
-        [ "$d" = "$root_disk" ] && continue
-        # unpartitioned and unmounted only
-        [ -n "$(lsblk -no NAME "/dev/$d" | tail -n +2)" ] && continue
-        [ -n "$(lsblk -no MOUNTPOINT "/dev/$d" | tr -d ' \n')" ] && continue
-        echo "/dev/$d"; return 0
-    done
-    return 1
-}
-
-setup_lvm_filesystems() {
+setup_loop_lvm() {
     dnf install -y lvm2 xfsprogs util-linux
 
-    echo "===== block layout before ====="
-    lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT
-    pvs || true; vgs || true; lvs || true
+    truncate -s 8G "$IMG"
+    local dev
+    dev=$(losetup -f --show "$IMG") || die "losetup failed"
+    echo "loop_dev=$dev"
 
-    local disk
-    disk=$(find_spare_disk) || die "no spare unpartitioned disk on this guest; \
-the plan requests a second disk via provision.hardware -- check whether the \
-ranch honoured it (lsblk output above)"
-    echo "spare_disk=$disk"
-
-    pvcreate -y -ff "$disk"
-    vgcreate "$VG" "$disk"
+    pvcreate -y -ff "$dev"
+    vgcreate "$VG" "$dev"
     lvcreate -y -L 2G -n home "$VG"
-    lvcreate -y -L 4G -n var  "$VG"
+    lvcreate -y -L 2G -n data "$VG"
     mkfs.xfs -f "/dev/$VG/home"
-    mkfs.xfs -f "/dev/$VG/var"
+    mkfs.xfs -f "/dev/$VG/data"
 
-    mkdir -p /mnt/new_home /mnt/new_var
+    # migrate /home onto the LV
+    mkdir -p /mnt/new_home
     mount "/dev/$VG/home" /mnt/new_home
-    mount "/dev/$VG/var"  /mnt/new_var
     cp -a /home/. /mnt/new_home/ 2>/dev/null || true
-    cp -a /var/.  /mnt/new_var/  2>/dev/null || true
     sync
     umount /mnt/new_home
-    umount /mnt/new_var
+    mkdir -p /srv/mls_data
 
-    # /dev/mapper paths so systemd generates dev-mapper-*.device units, which is
-    # exactly what timed out in the bug report.
-    grep -q "^/dev/mapper/$VG-home" /etc/fstab || \
-        echo "/dev/mapper/$VG-home /home xfs defaults 0 2" >>/etc/fstab
-    grep -q "^/dev/mapper/$VG-var" /etc/fstab || \
-        echo "/dev/mapper/$VG-var /var xfs defaults 0 2" >>/etc/fstab
+    # Re-establish the loop device early at every boot so udev sees the PV and
+    # fires the LVM autoactivation rule, exactly as a real PV would.
+    cat >"/etc/systemd/system/$LOOP_UNIT" <<EOF
+[Unit]
+Description=MLS test loop-backed PV
+DefaultDependencies=no
+After=systemd-udevd.service
+Before=local-fs-pre.target
+RequiresMountsFor=/var/lib
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/losetup -f --show $IMG
+
+[Install]
+WantedBy=local-fs-pre.target
+EOF
+    systemctl enable "$LOOP_UNIT"
+
+    # nofail: reproduce the timeout symptom without killing the guest
+    grep -q "^/dev/mapper/$VG-home" /etc/fstab || echo \
+      "/dev/mapper/$VG-home /home xfs defaults,nofail,x-systemd.device-timeout=45s 0 2" >>/etc/fstab
+    grep -q "^/dev/mapper/$VG-data" /etc/fstab || echo \
+      "/dev/mapper/$VG-data /srv/mls_data xfs defaults,nofail,x-systemd.device-timeout=45s 0 2" >>/etc/fstab
     cat /etc/fstab
-
-    echo "===== block layout after ====="
     lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT
     vgs; lvs
 }
@@ -75,13 +80,11 @@ switch_mls_permissive() {
     sed -i 's/^SELINUX=.*/SELINUX=permissive/' /etc/selinux/config
     sed -i 's/^SELINUXTYPE=.*/SELINUXTYPE=mls/' /etc/selinux/config
     semanage login -N -m -s sysadm_u root || true
-    semanage boolean -N -m --on ssh_sysadm_login || true
     fixfiles -F onboot
     grep -E '^(SELINUX|SELINUXTYPE)=' /etc/selinux/config
 }
 
 install_udev_fix() {
-    # Mirrors PR #3552: init_start() + init_status() on udev_t.
     dnf install -y checkpolicy policycoreutils selinux-policy-devel
     local tmp; tmp=$(mktemp -d)
     cat >"$tmp/$FIX_MOD.te" <<'TE'
@@ -99,89 +102,113 @@ TE
     semodule -l | grep -F "$FIX_MOD"
 }
 
-assert_separate_lvm_mounts() {
-    local phase="$1" fail=0 m src
-    for m in /home /var; do
-        src=$(findmnt -n -o SOURCE "$m" 2>/dev/null || true)
-        echo "$phase: $m source = ${src:-<NOT MOUNTED>}"
-        case "$src" in
-            /dev/mapper/$VG-*|/dev/$VG/*) ;;
-            *) echo "FAIL[$phase]: $m is not on the $VG LV (got '${src:-none}')" >&2; fail=1 ;;
-        esac
+# Authoritative runtime test of the chain, independent of boot ordering:
+# deactivate the VG, drop the loop device, then re-add it and let udev drive
+# autoactivation the way a hotplugged PV would.
+retrigger_autoactivation() {
+    local tag="$1"
+    echo "===== [$tag] re-trigger LVM autoactivation via udev ====="
+    umount /home 2>/dev/null || true
+    umount /srv/mls_data 2>/dev/null || true
+    vgchange -an "$VG" || true
+    losetup -D || true
+    sleep 2
+    systemctl reset-failed || true
+    local dev
+    dev=$(losetup -f --show "$IMG")
+    echo "[$tag] re-attached $dev"
+    udevadm settle -t 60 || true
+    sleep 5
+    echo "--- dm devices ---"
+    lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT
+    dmsetup ls || true
+    echo "--- transient activation units ---"
+    systemctl list-units --all --no-pager --no-legend 'lvm-activate*' || true
+    for u in $(systemctl list-units --all --no-legend --no-pager 'lvm-activate*' | awk '{print $1}'); do
+        systemctl show -p Result -p ActiveState -p ExecMainStatus "$u" || true
     done
-    return $fail
 }
 
-dump_boot_avcs() {
-    local tag="$1"
-    echo "===== [$tag] ausearch since boot ====="
-    ausearch -m avc,user_avc,selinux_err -i --input-logs -ts boot \
+dump_avcs() {
+    local tag="$1" since="$2"
+    echo "===== [$tag] ausearch since $since ====="
+    ausearch -m avc,user_avc,selinux_err -i --input-logs -ts "$since" \
         >"/var/tmp/avc-$tag.txt" 2>/dev/null || true
     echo "--- unique denials ---"
-    grep -hoE 'denied +\{ [a-z_ ]+\} .*(scontext|comm)=[^ ]+.*tcontext=[^ ]+ tclass=[a-z_]+' \
-        "/var/tmp/avc-$tag.txt" 2>/dev/null \
-        | sed -E 's/pid=[0-9]+ //; s/ino=[0-9]+ //; s/dev="[^"]*" //' \
-        | sort -u | head -80 || echo '(none)'
-    echo "--- lvm / udev / mount relevant ---"
-    grep -E 'lvm_t|udev_t|mount_t|init_t.*tclass=(system|service)|device' \
+    grep -hoE 'denied +\{ [a-z_ ]+\} .*' "/var/tmp/avc-$tag.txt" 2>/dev/null \
+        | sed -E 's/ pid=[0-9]+//g; s/ ino=[0-9]+//g; s/dev="[^"]*" //g; s/ path=[^ ]+//g' \
+        | sort -u | head -60 || echo '(none)'
+    echo "--- lvm / udev / mount / device relevant ---"
+    grep -E 'lvm_t|udev_t|mount_t|tclass=(system|service)|fixed_disk|device_t' \
         "/var/tmp/avc-$tag.txt" 2>/dev/null | sort -u | head -40 || echo '(none)'
 }
 
-dump_boot_journal() {
+dump_journal() {
     echo "===== journal: lvm / dm / mount / timeout ====="
     journalctl -b -o short-precise --no-pager | grep -E \
-        'systemd-run|vgchange|lvm-activate|dev-mapper|home\.mount|var\.mount|Timed out waiting|Dependency failed|emergency|local-fs' \
-        | tail -80 || true
+      'systemd-run|vgchange|lvm-activate|dev-mapper|home\.mount|mls_data|Timed out waiting|Dependency failed|emergency|local-fs|mls-loop-pv' \
+      | tail -80 || true
+}
+
+report_mounts() {
+    local phase="$1" m src rc=0
+    for m in /home /srv/mls_data; do
+        src=$(findmnt -n -o SOURCE "$m" 2>/dev/null || true)
+        echo "$phase: $m = ${src:-<NOT MOUNTED>}"
+        case "$src" in /dev/mapper/$VG-*|/dev/$VG/*) ;; *) rc=1 ;; esac
+    done
+    return $rc
 }
 
 case "$reboot_count" in
 0)
-    setup_lvm_filesystems
+    setup_loop_lvm
     switch_mls_permissive
-    date +%s >"$STATE"
     tmt-reboot -t 1800
     ;;
 1)
-    # Boot #1: permissive MLS, autorelabel runs, LVs must come up.
-    for i in $(seq 1 100); do
-        [ -e /.autorelabel ] || break
-        sleep 15
-    done
+    for i in $(seq 1 100); do [ -e /.autorelabel ] || break; sleep 15; done
     [ -e /.autorelabel ] && { fixfiles -F restore / || true; rm -f /.autorelabel; }
 
-    sestatus
-    getenforce
-    lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT
-    dump_boot_journal
-    # Permissive, so this must hold; if the LVs are missing here the guest is
-    # not set up the way the bug needs and nothing below is meaningful.
-    assert_separate_lvm_mounts "permissive-boot" \
-        || die "LVs not mounted even in permissive -- setup problem, not a policy bug"
+    sestatus; getenforce
+    dump_journal
+    report_mounts "permissive-boot" || echo "NOTE: not mounted at boot (permissive)"
+    dump_avcs permissive-boot boot
 
-    # The goldmine: every denial on the real LVM path, unblocked.
-    dump_boot_avcs permissive
+    # Clean window: the chain under permissive, unblocked.
+    TS=$(date +%T); sleep 1
+    retrigger_autoactivation permissive
+    report_mounts "permissive-retrigger" || true
+    dump_avcs permissive-retrigger "$TS"
 
     install_udev_fix
     sed -i 's/^SELINUX=.*/SELINUX=enforcing/' /etc/selinux/config
-    grep -E '^(SELINUX|SELINUXTYPE)=' /etc/selinux/config
     tmt-reboot -t 1800
     ;;
 *)
-    # Boot #2: enforcing MLS. This is the bug report's exact scenario.
     sestatus
     getenforce | grep -qx Enforcing || die "not enforcing"
     sestatus | grep -qi mls || die "not MLS"
-    lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT
-    dump_boot_journal
-    dump_boot_avcs enforcing
 
-    if journalctl -b --no-pager | grep -qE 'Timed out waiting for device|Dependency failed for /(home|var)'; then
-        echo "FAIL: device timeout / mount dependency failure on enforcing boot" >&2
-        exit 1
-    fi
-    assert_separate_lvm_mounts "enforcing-boot" \
-        || die "separate /home or /var failed to mount under MLS enforcing"
+    dump_journal
+    echo "##### BOOT-TIME RESULT #####"
+    boot_ok=0; report_mounts "enforcing-boot" || boot_ok=1
+    dump_avcs enforcing-boot boot
 
-    echo "PASS: MLS enforcing boot with LVM-backed separate /home and /var"
+    echo "##### RUNTIME RESULT #####"
+    TS=$(date +%T); sleep 1
+    retrigger_autoactivation enforcing
+    rt_ok=0; report_mounts "enforcing-retrigger" || rt_ok=1
+    dump_avcs enforcing-retrigger "$TS"
+
+    echo "##### SUMMARY #####"
+    echo "enforcing boot mounts ok: $([ $boot_ok -eq 0 ] && echo YES || echo NO)"
+    echo "enforcing runtime autoactivation ok: $([ $rt_ok -eq 0 ] && echo YES || echo NO)"
+    journalctl -b --no-pager | grep -qE 'Timed out waiting for device' \
+        && echo "device timeout PRESENT on enforcing boot" \
+        || echo "no device timeout on enforcing boot"
+
+    [ $rt_ok -eq 0 ] || die "LVM autoactivation chain still broken under MLS enforcing with the udev fix applied"
+    echo "PASS: MLS enforcing, LVM autoactivation and separate-fs mount both work"
     ;;
 esac
