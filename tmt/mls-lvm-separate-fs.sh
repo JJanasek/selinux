@@ -55,6 +55,9 @@ build_module() {
 
 setup_loop_lvm() {
     dnf install -y lvm2 xfsprogs util-linux
+    # losetup -f needs the loop module; at early boot nothing else loads it
+    echo loop >/etc/modules-load.d/mls-loop.conf
+    modprobe loop
     truncate -s 8G "$IMG"
     local dev
     dev=$(losetup -f --show "$IMG") || die "losetup failed"
@@ -102,6 +105,8 @@ retrigger() {
     losetup -f --show "$IMG"
     udevadm settle -t 60 || true
     sleep 5
+    systemctl daemon-reload
+    mount /home 2>/dev/null || true
     lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT
     dmsetup ls || true
     systemctl list-units --all --no-pager --no-legend 'lvm-activate*' || true
