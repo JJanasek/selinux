@@ -17,7 +17,7 @@ set -eo pipefail
 
 reboot_count="${TMT_REBOOT_COUNT:-0}"
 VG=vg_mls
-IMG=/var/lib/mls-pv.img
+IMG=/mls-pv.img
 
 # shellcheck source=/dev/null
 source "$TMT_TREE/tmt/prepare_for_mls.sh"
@@ -65,13 +65,18 @@ setup_loop_lvm() {
     pvcreate -y -ff "$dev"
     vgcreate "$VG" "$dev"
     lvcreate -y -L 2G -n home "$VG"
+    lvcreate -y -L 3G -n var "$VG"
     mkfs.xfs -f "/dev/$VG/home"
+    mkfs.xfs -f "/dev/$VG/var"
 
-    mkdir -p /mnt/new_home
-    mount "/dev/$VG/home" /mnt/new_home
-    cp -a /home/. /mnt/new_home/ 2>/dev/null || true
-    sync
-    umount /mnt/new_home
+    local m
+    for m in home var; do
+        mkdir -p "/mnt/new_$m"
+        mount "/dev/$VG/$m" "/mnt/new_$m"
+        cp -a "/$m/." "/mnt/new_$m/" 2>/dev/null || true
+        sync
+        umount "/mnt/new_$m"
+    done
 
     cat >/etc/systemd/system/mls-loop-pv.service <<EOF
 [Unit]
@@ -79,7 +84,6 @@ Description=MLS test loop-backed PV
 DefaultDependencies=no
 After=systemd-udevd.service
 Before=local-fs-pre.target
-RequiresMountsFor=/var/lib
 
 [Service]
 Type=oneshot
@@ -92,14 +96,18 @@ EOF
     systemctl enable mls-loop-pv.service
 
     # nofail: show the reported symptom without stranding the guest
-    grep -q "^/dev/mapper/$VG-home" /etc/fstab || echo \
-      "/dev/mapper/$VG-home /home xfs defaults,nofail,x-systemd.device-timeout=45s 0 2" >>/etc/fstab
+    for m in home var; do
+        grep -q "^/dev/mapper/$VG-$m " /etc/fstab || echo \
+          "/dev/mapper/$VG-$m /$m xfs defaults,nofail,x-systemd.device-timeout=45s 0 2" >>/etc/fstab
+    done
+    cat /etc/fstab
     lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT
 }
 
 # Drive the chain the way a hotplugged PV would, independent of boot ordering.
 retrigger() {
     umount /home 2>/dev/null || true
+    umount /var 2>/dev/null || true
     vgchange -an "$VG" || true
     losetup -D || true
     sleep 2
@@ -108,6 +116,7 @@ retrigger() {
     sleep 5
     systemctl daemon-reload
     mount /home 2>/dev/null || true
+    mount /var 2>/dev/null || true
     lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT
     dmsetup ls || true
     systemctl list-units --all --no-pager --no-legend 'lvm-activate*' || true
@@ -128,8 +137,17 @@ dump_journal() {
       | tail -60 || true
 }
 
-home_on_lv() {
-    findmnt -n -o SOURCE /home 2>/dev/null | grep -qE "^/dev/(mapper/$VG-|$VG/)"
+# Both /home and /var must come from the VG, as in the report.
+fs_on_lv() {
+    local m
+    for m in /home /var; do
+        findmnt -n -o SOURCE "$m" 2>/dev/null | grep -qE "^/dev/(mapper/$VG-|$VG/)" || return 1
+    done
+}
+
+report_mounts() {
+    echo "$1: /home = $(findmnt -n -o SOURCE /home 2>/dev/null || echo NONE)" \
+         "| /var = $(findmnt -n -o SOURCE /var 2>/dev/null || echo NONE)"
 }
 
 case "$reboot_count" in
@@ -152,13 +170,13 @@ case "$reboot_count" in
     done
     sestatus; getenforce
     dump_journal
-    echo "permissive boot: /home = $(findmnt -n -o SOURCE /home || echo NONE)"
+    report_mounts "permissive boot"
     dump_avcs permissive-boot boot
 
     # The chain under permissive: every denial on it, unblocked.
     ts=$(date +%T); sleep 1
     retrigger
-    echo "permissive retrigger: /home = $(findmnt -n -o SOURCE /home || echo NONE)"
+    report_mounts "permissive retrigger"
     dump_avcs permissive-retrigger "$ts"
 
     install_harness_module
@@ -172,14 +190,14 @@ case "$reboot_count" in
     sestatus | grep -qi mls || die "not MLS"
     dump_journal
 
-    boot_ok=NO; if home_on_lv; then boot_ok=YES; fi
-    echo "enforcing boot: /home = $(findmnt -n -o SOURCE /home || echo NONE)"
+    boot_ok=NO; if fs_on_lv; then boot_ok=YES; fi
+    report_mounts "enforcing boot"
     dump_avcs enforcing-boot boot
 
     ts=$(date +%T); sleep 1
     retrigger
-    rt_ok=NO; if home_on_lv; then rt_ok=YES; fi
-    echo "enforcing retrigger: /home = $(findmnt -n -o SOURCE /home || echo NONE)"
+    rt_ok=NO; if fs_on_lv; then rt_ok=YES; fi
+    report_mounts "enforcing retrigger"
     dump_avcs enforcing-retrigger "$ts"
 
     echo "##### SUMMARY #####"
@@ -190,6 +208,6 @@ case "$reboot_count" in
         && echo "device timeout: PRESENT" || echo "device timeout: absent"
 
     [ "$rt_ok" = YES ] || die "LVM autoactivation chain still broken under MLS enforcing"
-    echo "PASS: MLS enforcing, LVM autoactivation and separate-fs mount both work"
+    echo "PASS: MLS enforcing, LVM autoactivation with /home and /var on LVs"
     ;;
 esac
