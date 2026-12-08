@@ -51,6 +51,31 @@ allow udev_t init_t:system { start status };
 ' 'type udev_t; type init_t;'
 }
 
+# "dnf copr enable" guesses the chroot from the running system and picks
+# epel-9 on CentOS Stream, so write the repo file directly instead.
+COPR_REPO_ID=mls-copr
+enable_copr() {
+    local owner=${1%%/*} project=${1#*/} chroot
+    # shellcheck source=/dev/null
+    . /etc/os-release
+    case "$ID" in
+        centos) chroot=centos-stream-$VERSION_ID ;;
+        rhel)   chroot=rhel-$VERSION_ID ;;
+        *)      chroot=$ID-$VERSION_ID ;;
+    esac
+    cat >"/etc/yum.repos.d/$COPR_REPO_ID.repo" <<EOF
+[$COPR_REPO_ID]
+name=COPR $owner/$project
+baseurl=https://download.copr.fedorainfracloud.org/results/$owner/$project/$chroot-\$basearch/
+gpgcheck=0
+enabled=1
+# the distro can carry a higher release of the same version
+priority=1
+EOF
+    dnf -q --disablerepo='*' --enablerepo="$COPR_REPO_ID" makecache \
+        || die "COPR chroot $chroot not available in $1"
+}
+
 build_module() {
     local name=$1 rules=$2 req=$3 tmp
     tmp=$(mktemp -d)
@@ -184,9 +209,14 @@ report_mounts() {
 case "$reboot_count" in
 0)
     if [ -n "${COPR_REPO:-}" ]; then
-        dnf install -y 'dnf-command(copr)' || true
-        dnf -y copr enable "$COPR_REPO"
+        enable_copr "$COPR_REPO"
         dnf install -y --allowerasing selinux-policy selinux-policy-devel selinux-policy-mls
+        rpm -q selinux-policy selinux-policy-mls selinux-policy-devel
+        want=$(dnf --disablerepo='*' --enablerepo="$COPR_REPO_ID" repoquery \
+                   --qf '%{evr}' selinux-policy 2>/dev/null | sort -V | tail -1)
+        got=$(rpm -q --qf '%{evr}' selinux-policy)
+        [ -n "$want" ] && [ "$want" = "$got" ] \
+            || die "installed selinux-policy is $got, not the COPR build $want"
     fi
     dnf install -y selinux-policy-mls selinux-policy-devel policycoreutils-python-utils audit
     setup_loop_lvm
