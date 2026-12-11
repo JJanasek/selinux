@@ -137,6 +137,13 @@ case "$reboot_count" in
     ln -sf /usr/lib/systemd/system/cloud-init.target /etc/systemd/system/multi-user.target.wants/cloud-init.target
     semodule -DB
 
+    # review: run cloud-init units in cloud_init_t instead of allowing initrc_t
+    for u in cloud-init-local cloud-init-network cloud-init cloud-config cloud-final; do
+        d=/etc/systemd/system/$u.service.d
+        mkdir -p "$d"
+        printf '[Service]\nSELinuxContext=system_u:system_r:cloud_init_t:s0\n' > "$d/10-selinuxcontext.conf"
+    done
+
     cloud-init clean --logs
     sed -i 's/^SELINUX=.*/SELINUX=enforcing/' /etc/selinux/config
     tmt-reboot -t 1200
