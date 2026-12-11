@@ -1,15 +1,17 @@
 #!/bin/bash
-# Dump all AVCs since boot, de-duplicated (permissive domains log, not deny).
+# Gate: cloud-init must reach "done" under MLS enforcing with no denials
+# for the cloud-init related domains. Full denial list is always dumped.
 timeout 300 cloud-init status --wait || true
-cloud-init status --long || true
+status=$(cloud-init status --long 2>&1)
+echo "$status"
 sestatus
-echo "=== cloud-init context ==="; cat /var/log/cloud-init-selinux-context.log 2>&1 || true
-echo "=== unique denials ==="
-ausearch -m AVC,USER_AVC --input-logs -ts boot 2>/dev/null \
-  | grep -o 'avc: *denied *{[^}]*}.*' \
-  | sed -E 's/ pid=[0-9]+//; s/ ino=[0-9]+//; s/ dev="[^"]*"//; s/ name="[^"]*"/ name=X/; s/ path="[^"]*"/ path=X/; s/ permissive=[01]//' \
-  | sed -E 's/.*{ *([^}]*)} *for *(.*)scontext=([^ ]*) tcontext=([^ ]*) tclass=([^ ]*).*/\3 -> \4 : \5 { \1}/' \
-  | awk '{sub(/:s0.*->/," ->"); print}' | sort | uniq -c | sort -rn
-echo "=== raw ==="
-ausearch -m AVC,USER_AVC --input-logs -ts boot 2>&1 | head -2000
-exit 0
+avc=$(ausearch -m AVC,USER_AVC --input-logs -ts boot 2>/dev/null || true)
+echo "=== all denials since boot ==="
+echo "$avc" | grep -E 'avc: +denied' | cut -c1-400
+echo "=== denials for cloud-init domains ==="
+bad=$(echo "$avc" | grep -E 'avc: +denied' | grep -E 'scontext=[^ ]*:(cloud_init_t|initrc_t|udev_t|fsadm_t|ssh_keygen_t|passwd_t|dhcpc_t|ifconfig_t):|tcontext=[^ ]*:cloud_init_t:' | grep -v 'permissive=1' || true)
+echo "$bad" | cut -c1-400
+rc=0
+echo "$status" | grep -q '^status: done' || { echo "FAIL: cloud-init not done"; rc=1; }
+[ -n "$bad" ] && { echo "FAIL: enforcing denials above"; rc=1; }
+exit $rc
