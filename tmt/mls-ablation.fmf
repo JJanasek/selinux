@@ -1,0 +1,24 @@
+summary: PR 3380 ablation - MLS boot with permissive cloud-init domains, dump needed denials
+description: |
+    Installs the ablation COPR build (rawhide policy without the PR 3380
+    allows, cloud_init_t/udev_t/fsadm_t/initrc_t/... permissive), switches
+    to MLS enforcing and lists every AVC logged since boot. Each unique
+    denial is an allow the PR really needs.
+
+environment:
+  STS_KERNEL: none
+
+prepare:
+  - name: COPR selinux-policy-mls and MLS switch (2 reboots)
+    how: shell
+    script: $TMT_TREE/tmt/mls-final-copr-prepare.sh
+
+discover:
+  how: shell
+  tests:
+    - name: /ablation-avc
+      duration: 20m
+      test: $TMT_TREE/tmt/mls-ablation-avc.sh
+
+execute:
+  how: tmt
