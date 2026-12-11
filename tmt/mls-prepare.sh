@@ -17,8 +17,12 @@ case "${TMT_REBOOT_COUNT:-0}" in
     if [ -n "${COPR_REPO:-}" ]; then
         dnf -y install 'dnf-command(copr)'
         dnf -y copr enable "$COPR_REPO"
+        # Without this dnf takes the Fedora build, which can have a higher
+        # version than the COPR one.
+        dnf config-manager setopt "copr:copr.fedorainfracloud.org:${COPR_REPO%%/*}:${COPR_REPO##*/}.priority=1"
     fi
     dnf -y install selinux-policy-mls selinux-policy-devel policycoreutils-python-utils audit
+    rpm -q selinux-policy selinux-policy-mls selinux-policy-devel
     # AVCs are checked from here on, not only from the last boot
     date '+%m/%d/%Y %H:%M:%S' > /var/tmp/mls-start
     prepare_for_mls_configure
