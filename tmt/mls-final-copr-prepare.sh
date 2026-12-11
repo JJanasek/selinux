@@ -137,6 +137,16 @@ case "$reboot_count" in
     ln -sf /usr/lib/systemd/system/cloud-init.target /etc/systemd/system/multi-user.target.wants/cloud-init.target
     semodule -DB
 
+    # run the stage shims (sh -c 'nc ... | sh') in cloud_init_t
+    for u in cloud-init-local cloud-init-network cloud-config cloud-final; do
+        d=/etc/systemd/system/$u.service.d
+        mkdir -p "$d"
+        printf '[Service]\nSELinuxContext=system_u:system_r:cloud_init_t:s0-s15:c0.c1023\n' > "$d/10-selinuxcontext.conf"
+    done
+    # cloud-init-main already runs restorecon /run/cloud-init before this unit;
+    # restorecon would otherwise run in cloud_init_t here
+    printf 'ExecStartPre=\n' >> /etc/systemd/system/cloud-init-local.service.d/10-selinuxcontext.conf
+
     cloud-init clean --logs
     sed -i 's/^SELINUX=.*/SELINUX=enforcing/' /etc/selinux/config
     tmt-reboot -t 1200
