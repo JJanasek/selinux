@@ -24,6 +24,7 @@
 #include "helpers.h"
 
 #include <sepol/context.h>
+#include <sepol/module_to_cil.h>
 #include <sepol/context_record.h>
 #include <sepol/policydb/expand.h>
 #include <sepol/policydb/link.h>
@@ -213,6 +214,282 @@ out:
 }
 
 /*
+ * Write the policy and read it back; *out is the reread policy. A failed
+ * read already destroys the policydb it was reading into.
+ */
+static int image_round_trip(sepol_policydb_t *p, sepol_policydb_t **out)
+{
+	void *image = NULL;
+	size_t len = 0;
+	sepol_policydb_t *back = NULL;
+	int rc = -1;
+
+	*out = NULL;
+	if (sepol_policydb_to_image(NULL, p, &image, &len))
+		return -1;
+	if (sepol_policydb_create(&back))
+		goto out;
+	if (sepol_policydb_from_image(NULL, image, len, back)) {
+		free(back);
+		goto out;
+	}
+	*out = back;
+	rc = 0;
+out:
+	free(image);
+	return rc;
+}
+
+static int add_user(sepol_policydb_t *p, const char *name, const char *role,
+		    const char *range)
+{
+	sepol_user_t *user = NULL;
+	const char *roles[] = { role };
+	int rc = -1;
+
+	if (sepol_user_create(NULL, &user))
+		return -1;
+	if (sepol_user_set_name(NULL, user, name) ||
+	    sepol_user_set_roles(NULL, user, roles, 1))
+		goto out;
+	if (mls && (sepol_user_set_mlslevel(NULL, user, "s0") ||
+		    sepol_user_set_mlsrange(NULL, user, range)))
+		goto out;
+	rc = modify_user(p, user);
+out:
+	sepol_user_free(user);
+	return rc;
+}
+
+static int user_exists(sepol_policydb_t *p, const char *name)
+{
+	sepol_user_key_t *key = NULL;
+	int exists = -1;
+
+	if (sepol_user_key_create(NULL, name, &key))
+		return -1;
+	if (sepol_user_exists(NULL, p, key, &exists))
+		exists = -1;
+	sepol_user_key_free(key);
+	return exists;
+}
+
+static void user_scope_free(hashtab_key_t key, hashtab_datum_t datum,
+			    void *arg __attribute__((unused)))
+{
+	scope_datum_t *scope = datum;
+
+	free(key);
+	if (scope) {
+		free(scope->decl_ids);
+		free(scope);
+	}
+}
+
+/*
+ * On a kernel policy, which is what libsemanage passes in, an added user
+ * gets no scope entry, and the policy still validates.
+ */
+void test_user_modify_kernel_not_declared(void)
+{
+	sepol_policydb_t *kern = load_kernel_user_policy();
+	sepol_policydb_t *back = NULL;
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(kern);
+	CU_ASSERT_EQUAL(
+		add_user(kern, "kern_added_u", "user_r", "s0-s0:c0.c23"), 0);
+	CU_ASSERT_EQUAL(user_exists(kern, "kern_added_u"), 1);
+	CU_ASSERT_PTR_NULL(
+		hashtab_search(kern->p.scope[SYM_USERS].table, "kern_added_u"));
+	CU_ASSERT_EQUAL(image_round_trip(kern, &back), 0);
+	if (back)
+		CU_ASSERT_EQUAL(user_exists(back, "kern_added_u"), 1);
+	sepol_policydb_free(back);
+	sepol_policydb_free(kern);
+}
+
+/*
+ * If declaring a new user fails (here because the scope table already
+ * holds an entry for the name), the call fails and leaves no trace of
+ * the user; adding it again then works and the policy validates.
+ */
+void test_user_modify_add_is_all_or_nothing(void)
+{
+	sepol_policydb_t spdb, *back = NULL;
+	scope_datum_t *stray;
+	char *stray_key;
+	uint32_t nprim;
+	avrule_decl_t *decl;
+
+	memset(&spdb, 0, sizeof(spdb));
+	CU_ASSERT_EQUAL_FATAL(test_load_policy(&spdb.p, POLICY_BASE, mls,
+					       "test-expander",
+					       "user-base.conf"),
+			      0);
+	decl = spdb.p.global->branch_list;
+	nprim = spdb.p.p_users.nprim;
+
+	stray_key = strdup("blocked_u");
+	stray = calloc(1, sizeof(*stray));
+	CU_ASSERT_PTR_NOT_NULL_FATAL(stray_key);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(stray);
+	stray->scope = SCOPE_REQ;
+	CU_ASSERT_EQUAL_FATAL(hashtab_insert(spdb.p.scope[SYM_USERS].table,
+					     stray_key, stray),
+			      0);
+
+	CU_ASSERT_NOT_EQUAL(
+		add_user(&spdb, "blocked_u", "user_r", "s0-s0:c0.c23"), 0);
+	CU_ASSERT_EQUAL(user_exists(&spdb, "blocked_u"), 0);
+	CU_ASSERT_EQUAL(spdb.p.p_users.nprim, nprim);
+	CU_ASSERT_FALSE(
+		ebitmap_get_bit(&decl->declared.scope[SYM_USERS], nprim));
+	CU_ASSERT_PTR_EQUAL(hashtab_search(spdb.p.scope[SYM_USERS].table,
+					   "blocked_u"),
+			    stray);
+
+	/* Remove the stray entry; now adding the user works. */
+	{
+		char blocked[] = "blocked_u";
+
+		CU_ASSERT_EQUAL(hashtab_remove(spdb.p.scope[SYM_USERS].table,
+					       blocked, user_scope_free, NULL),
+				0);
+	}
+	CU_ASSERT_EQUAL(add_user(&spdb, "blocked_u", "user_r", "s0-s0:c0.c23"),
+			0);
+	CU_ASSERT_EQUAL(user_exists(&spdb, "blocked_u"), 1);
+	CU_ASSERT_EQUAL(image_round_trip(&spdb, &back), 0);
+	if (back)
+		CU_ASSERT_EQUAL(user_exists(back, "blocked_u"), 1);
+	sepol_policydb_free(back);
+	policydb_destroy(&spdb.p);
+}
+
+/*
+ * The categories of an added user survive writing, reading back, linking
+ * and expanding exactly, including a range that skips a whole ebitmap
+ * node (c63 and c128 with nothing in between).
+ */
+void test_user_modify_category_gap(void)
+{
+	sepol_policydb_t spdb, *back = NULL;
+	policydb_t expanded;
+	user_datum_t *user;
+	unsigned int bit, count = 0;
+	ebitmap_node_t *node;
+
+	if (!mls)
+		return;
+
+	memset(&spdb, 0, sizeof(spdb));
+	CU_ASSERT_EQUAL_FATAL(test_load_policy(&spdb.p, POLICY_BASE, mls,
+					       "test-mls-cats", "cats.conf"),
+			      0);
+	CU_ASSERT_EQUAL(add_user(&spdb, "gap_u", "ROLE1", "s0-s0:c63,c128"), 0);
+	CU_ASSERT_EQUAL(image_round_trip(&spdb, &back), 0);
+	policydb_destroy(&spdb.p);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(back);
+
+	CU_ASSERT_EQUAL_FATAL(policydb_init(&expanded), 0);
+	CU_ASSERT_EQUAL(link_modules(NULL, &back->p, NULL, 0, 0), 0);
+	CU_ASSERT_EQUAL(expand_module(NULL, &back->p, &expanded, 0, 0), 0);
+	user = hashtab_search(expanded.p_users.table, "gap_u");
+	CU_ASSERT_PTR_NOT_NULL(user);
+	if (user) {
+		ebitmap_for_each_positive_bit(&user->exp_range.level[1].cat,
+					      node, bit) {
+			CU_ASSERT(bit == 63 || bit == 128);
+			count++;
+		}
+		CU_ASSERT_EQUAL(count, 2);
+	}
+	policydb_destroy(&expanded);
+	sepol_policydb_free(back);
+}
+
+/*
+ * A user added to a base policy is declared like one from a user
+ * statement: a SCOPE_DECL entry for the global block, so that link and
+ * expand keep it, and the global block's declared bit, so that the
+ * module's CIL includes it. On MLS its semantic level and range are set,
+ * so the written policy validates and expand and CIL keep them.
+ */
+void test_user_modify_declares_user(void)
+{
+	sepol_policydb_t spdb, *back = NULL;
+	policydb_t expanded;
+	user_datum_t *datum, *expanded_user;
+	scope_datum_t *scope;
+	avrule_decl_t *decl;
+	char *cil = NULL;
+	size_t cil_len = 0;
+	FILE *fp;
+
+	memset(&spdb, 0, sizeof(spdb));
+	CU_ASSERT_EQUAL_FATAL(test_load_policy(&spdb.p, POLICY_BASE, mls,
+					       "test-expander",
+					       "user-base.conf"),
+			      0);
+	decl = spdb.p.global->branch_list;
+
+	CU_ASSERT_EQUAL(
+		add_user(&spdb, "api_added_u", "user_r", "s0-s0:c0.c23"), 0);
+	/* Updating it must leave it declared the same way. */
+	CU_ASSERT_EQUAL(
+		add_user(&spdb, "api_added_u", "user_r", "s0-s0:c0.c23"), 0);
+
+	datum = hashtab_search(spdb.p.p_users.table, "api_added_u");
+	CU_ASSERT_PTR_NOT_NULL_FATAL(datum);
+	scope = hashtab_search(spdb.p.scope[SYM_USERS].table, "api_added_u");
+	CU_ASSERT_PTR_NOT_NULL_FATAL(scope);
+	CU_ASSERT_EQUAL(scope->scope, SCOPE_DECL);
+	CU_ASSERT_EQUAL(scope->decl_ids_len, 1);
+	CU_ASSERT_EQUAL(scope->decl_ids[0], decl->decl_id);
+	CU_ASSERT(ebitmap_get_bit(&decl->declared.scope[SYM_USERS],
+				  datum->s.value - 1));
+
+	CU_ASSERT_EQUAL(image_round_trip(&spdb, &back), 0);
+	sepol_policydb_free(back);
+
+	/*
+	 * A base module read from a .pp file has no name, and
+	 * sepol_module_policydb_to_cil() names it "base" without freeing a
+	 * previous name; drop the source file name the parser set.
+	 */
+	free(spdb.p.name);
+	spdb.p.name = NULL;
+	fp = open_memstream(&cil, &cil_len);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(fp);
+	CU_ASSERT_EQUAL(sepol_module_policydb_to_cil(fp, &spdb.p, 0), 0);
+	fclose(fp);
+	CU_ASSERT_PTR_NOT_NULL(cil ? strstr(cil, "(user api_added_u)") : NULL);
+	if (mls) {
+		CU_ASSERT_PTR_NOT_NULL(
+			cil ? strstr(cil, "(userlevel api_added_u (s0 ))") :
+			      NULL);
+		CU_ASSERT_PTR_NOT_NULL(
+			cil ? strstr(cil,
+				     "(userrange api_added_u ((s0 ) (s0 (range c0 c23))))") :
+			      NULL);
+	}
+	free(cil);
+
+	CU_ASSERT_EQUAL_FATAL(policydb_init(&expanded), 0);
+	CU_ASSERT_EQUAL(link_modules(NULL, &spdb.p, NULL, 0, 0), 0);
+	CU_ASSERT_EQUAL(expand_module(NULL, &spdb.p, &expanded, 0, 0), 0);
+	expanded_user = hashtab_search(expanded.p_users.table, "api_added_u");
+	CU_ASSERT_PTR_NOT_NULL(expanded_user);
+	if (mls && expanded_user) {
+		CU_ASSERT_NOT_EQUAL(expanded_user->exp_dfltlevel.sens, 0);
+		CU_ASSERT(ebitmap_get_bit(
+			&expanded_user->exp_range.level[1].cat, 23));
+	}
+	policydb_destroy(&expanded);
+	policydb_destroy(&spdb.p);
+}
+
+/*
  * Add a user with the given MLS level and range (ignored without MLS).
  * Returns what sepol_user_modify() returns.
  */
@@ -369,4 +646,36 @@ void test_user_modify_keeps_bounds(void)
 	CU_ASSERT_FALSE(
 		ebitmap_get_bit(&joe->roles.roles, system_r->s.value - 1));
 	sepol_policydb_free(kern);
+}
+
+/*
+ * A module numbers only the categories it requires, so a category set
+ * cannot be turned into the module's semantic form from the bitmap
+ * alone. sepol_user_modify() therefore refuses an MLS module. Without
+ * MLS a user added to a module is declared as in a base policy.
+ */
+void test_user_modify_module(void)
+{
+	sepol_policydb_t mod;
+	scope_datum_t *scope;
+
+	memset(&mod, 0, sizeof(mod));
+	CU_ASSERT_EQUAL_FATAL(test_load_policy(&mod.p, POLICY_MOD, mls,
+					       "test-expander",
+					       "user-module-cats.conf"),
+			      0);
+	if (mls) {
+		/* c63 and c128 are the module's categories 1 and 2. */
+		CU_ASSERT_EQUAL(mod.p.p_cats.nprim, 2);
+		CU_ASSERT_NOT_EQUAL(
+			add_user(&mod, "apiu", "user_r", "s0-s0:c63,c128"), 0);
+		CU_ASSERT_EQUAL(user_exists(&mod, "apiu"), 0);
+	} else {
+		CU_ASSERT_EQUAL(add_user(&mod, "apiu", "user_r", NULL), 0);
+		scope = hashtab_search(mod.p.scope[SYM_USERS].table, "apiu");
+		CU_ASSERT_PTR_NOT_NULL(scope);
+		if (scope)
+			CU_ASSERT_EQUAL(scope->scope, SCOPE_DECL);
+	}
+	policydb_destroy(&mod.p);
 }

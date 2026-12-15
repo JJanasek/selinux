@@ -10,7 +10,19 @@
 extern "C" {
 #endif
 
-/* Modify the user, or add it, if the key is not found */
+/*
+ * Modify the user, or add it, if the key is not found. On failure the
+ * policydb is left as it was.
+ *
+ * On a base or module policydb, a user that is added is declared in the
+ * global block, so that link_modules() and expand_module() keep it. A
+ * user that the policy only requires, without declaring it, is updated
+ * but not declared, so link_modules() and expand_module() still leave it
+ * out.
+ *
+ * An MLS module policydb is refused: a module numbers only the categories
+ * it requires, so a user's categories cannot be stored there correctly.
+ */
 extern int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *policydb,
 			     const sepol_user_key_t *key,
 			     const sepol_user_t *data);

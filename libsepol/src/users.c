@@ -9,6 +9,8 @@
 #include <sepol/policydb/policydb.h>
 #include <sepol/policydb/hashtab.h>
 #include <sepol/policydb/expand.h>
+#include <sepol/policydb/util.h>
+#include "policydb_internal.h"
 #include "user_internal.h"
 #include "mls.h"
 
@@ -121,6 +123,18 @@ static int user_mls_valid(sepol_handle_t *handle, const policydb_t *policydb,
 	return 1;
 }
 
+static void user_scope_destroy(hashtab_key_t key, hashtab_datum_t datum,
+			       void *arg __attribute__((unused)))
+{
+	scope_datum_t *scope = datum;
+
+	free(key);
+	if (scope) {
+		free(scope->decl_ids);
+		free(scope);
+	}
+}
+
 int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 		      const sepol_user_key_t *key, const sepol_user_t *user)
 {
@@ -157,11 +171,25 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 	ebitmap_t new_cache;
 	mls_level_t new_dfltlevel;
 	mls_range_t new_range;
+	/* Semantic form of the level and range, for a base or module policy */
+	mls_semantic_level_t new_sem_dfltlevel;
+	mls_semantic_range_t new_sem_range;
+	/*
+	 * A new user in a base or module policy is declared in the global
+	 * block, as checkpolicy does for a user statement.
+	 */
+	avrule_decl_t *decl = NULL;
+	hashtab_key_t scope_key = NULL;
+	scope_datum_t *scope_datum = NULL;
+	int declared_bit = 0, scope_inserted = 0;
+	uint32_t value = 0;
 
 	ebitmap_init(&new_roles);
 	ebitmap_init(&new_cache);
 	mls_level_init(&new_dfltlevel);
 	mls_range_init(&new_range);
+	mls_semantic_level_init(&new_sem_dfltlevel);
+	mls_semantic_range_init(&new_sem_range);
 
 	if (!p || !key || !user)
 		return STATUS_ERR;
@@ -172,6 +200,20 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 	sepol_user_key_unpack(key, &cname);
 	if (!cname) {
 		ERR(handle, "user key name is NULL");
+		return STATUS_ERR;
+	}
+
+	/*
+	 * A module numbers only the categories it requires, so the semantic
+	 * form of a user's level and range, which is all a module keeps,
+	 * cannot be built from a category bitmap: requiring only c63 and
+	 * c128 makes them look adjacent. Refuse rather than store wrong
+	 * categories.
+	 */
+	if (policydb->policy_type == POLICY_MOD && policydb->mls) {
+		ERR(handle,
+		    "cannot add or modify user %s in an MLS module policy",
+		    cname);
 		return STATUS_ERR;
 	}
 
@@ -328,6 +370,15 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 	}
 
 	/*
+	 * A base or module policy keeps a user's level and range in semantic
+	 * form, which is what validation, expand and the CIL writer read.
+	 */
+	if (have_mls && policydb->policy_type != POLICY_KERN &&
+	    (mls_level_to_semantic(&new_dfltlevel, &new_sem_dfltlevel) ||
+	     mls_range_to_semantic(&new_range, &new_sem_range)))
+		goto omem;
+
+	/*
 	 * All names and MLS strings are validated; only now do we look up
 	 * (and possibly destroy/reinitialize) the target user_datum.
 	 */
@@ -361,6 +412,10 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 		usrdatum->exp_range = new_range;
 		mls_level_init(&new_dfltlevel);
 		mls_range_init(&new_range);
+		usrdatum->dfltlevel = new_sem_dfltlevel;
+		usrdatum->range = new_sem_range;
+		mls_semantic_level_init(&new_sem_dfltlevel);
+		mls_semantic_range_init(&new_sem_range);
 	}
 
 	/* If there are no errors, and this is a new user, add the user to policy */
@@ -370,6 +425,28 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 		if (policydb->p_users.nprim == UINT32_MAX) {
 			ERR(handle, "too many users");
 			goto err;
+		}
+		value = policydb->p_users.nprim + 1;
+
+		if (policydb->policy_type != POLICY_KERN) {
+			if (!policydb->global ||
+			    !policydb->global->branch_list) {
+				ERR(handle, "policy has no global block");
+				goto err;
+			}
+			decl = policydb->global->branch_list;
+
+			scope_key = strdup(cname);
+			if (!scope_key)
+				goto omem;
+			scope_datum = calloc(1, sizeof(*scope_datum));
+			if (!scope_datum)
+				goto omem;
+			scope_datum->scope = SCOPE_DECL;
+			if (add_i_to_a(decl->decl_id,
+				       &scope_datum->decl_ids_len,
+				       &scope_datum->decl_ids) == -1)
+				goto omem;
 		}
 
 		/* Ensure reverse lookup array has enough space */
@@ -394,12 +471,35 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 		if (!name)
 			goto omem;
 
+		/*
+		 * Declare the user, then store it. If a step fails, the
+		 * steps before it are undone below, so that a failed call
+		 * leaves no trace of the user.
+		 */
+		if (decl) {
+			if (ebitmap_set_bit(&decl->declared.scope[SYM_USERS],
+					    value - 1, 1))
+				goto omem;
+			declared_bit = 1;
+			if (hashtab_insert(policydb->scope[SYM_USERS].table,
+					   scope_key, scope_datum) < 0) {
+				ERR(handle, "could not declare user %s", cname);
+				goto err;
+			}
+			scope_inserted = 1;
+		}
+
 		/* Store user */
-		usrdatum->s.value = policydb->p_users.nprim + 1;
+		usrdatum->s.value = value;
 		if (hashtab_insert(policydb->p_users.table, name,
 				   (hashtab_datum_t)usrdatum) < 0)
 			goto omem;
 		policydb->p_users.nprim++;
+		/* The user is in the policy; nothing below undoes that. */
+		scope_key = NULL;
+		scope_datum = NULL;
+		scope_inserted = 0;
+		declared_bit = 0;
 
 		/* Set up reverse entry */
 		policydb->p_user_val_to_name[usrdatum->s.value - 1] = name;
@@ -419,12 +519,24 @@ omem:
 err:
 	ERR(handle, "could not load %s into policy", cname);
 
+	if (scope_inserted) {
+		/* Also frees scope_key and scope_datum. */
+		hashtab_remove(policydb->scope[SYM_USERS].table, scope_key,
+			       user_scope_destroy, NULL);
+		scope_key = NULL;
+		scope_datum = NULL;
+	}
+	if (declared_bit)
+		ebitmap_set_bit(&decl->declared.scope[SYM_USERS], value - 1, 0);
+	user_scope_destroy(scope_key, scope_datum, NULL);
 	free(name);
 	free(roles);
 	ebitmap_destroy(&new_roles);
 	ebitmap_destroy(&new_cache);
 	mls_level_destroy(&new_dfltlevel);
 	mls_range_destroy(&new_range);
+	mls_semantic_level_destroy(&new_sem_dfltlevel);
+	mls_semantic_range_destroy(&new_sem_range);
 	if (new && usrdatum) {
 		user_datum_destroy(usrdatum);
 		free(usrdatum);

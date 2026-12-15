@@ -28,5 +28,10 @@ void test_user_modify_updates_role_cache(void);
 void test_user_modify_category_not_in_level(void);
 void test_user_modify_level_outside_range(void);
 void test_user_modify_keeps_bounds(void);
+void test_user_modify_kernel_not_declared(void);
+void test_user_modify_add_is_all_or_nothing(void);
+void test_user_modify_category_gap(void);
+void test_user_modify_declares_user(void);
+void test_user_modify_module(void);
 
 #endif
