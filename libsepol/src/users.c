@@ -99,10 +99,32 @@ err:
 	return STATUS_ERR;
 }
 
+/*
+ * expand_module() rejects a base or module policy with a user whose level
+ * or range has a category that its sensitivity does not allow, so refuse
+ * it here. A kernel policy has always accepted it.
+ */
+static int user_mls_valid(sepol_handle_t *handle, const policydb_t *policydb,
+			  context_struct_t *context, const char *str,
+			  const char *name)
+{
+	if (policydb->policy_type == POLICY_KERN)
+		return 1;
+
+	/* object_r skips the check that the user may have the range. */
+	context->role = OBJECT_R_VAL;
+	if (!mls_context_isvalid(policydb, context)) {
+		ERR(handle, "MLS level or range %s is not valid for user %s",
+		    str, name);
+		return 0;
+	}
+	return 1;
+}
+
 int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 		      const sepol_user_key_t *key, const sepol_user_t *user)
 {
-	policydb_t *policydb = &p->p;
+	policydb_t *policydb;
 
 	/* For user data */
 	const char *cname, *cmls_level, *cmls_range;
@@ -119,11 +141,39 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 	context_struct_t context;
 	unsigned bit;
 	int new = 0;
+	int have_mls = 0;
 
 	ebitmap_node_t *rnode;
 
+	/*
+	 * Resolved/validated new state, built up before touching any
+	 * existing user_datum. This way a validation failure (e.g. an
+	 * undefined role name, or a malformed MLS level/range -- both
+	 * trivially caused by a bad caller argument, not just OOM) never
+	 * leaves a previously-valid user blanked out or partially updated
+	 * in the live policydb.
+	 */
+	ebitmap_t new_roles;
+	ebitmap_t new_cache;
+	mls_level_t new_dfltlevel;
+	mls_range_t new_range;
+
+	ebitmap_init(&new_roles);
+	ebitmap_init(&new_cache);
+	mls_level_init(&new_dfltlevel);
+	mls_range_init(&new_range);
+
+	if (!p || !key || !user)
+		return STATUS_ERR;
+
+	policydb = &p->p;
+
 	/* First, extract all the data */
 	sepol_user_key_unpack(key, &cname);
+	if (!cname) {
+		ERR(handle, "user key name is NULL");
+		return STATUS_ERR;
+	}
 
 	cmls_level = sepol_user_get_mlslevel(user);
 	cmls_range = sepol_user_get_mlsrange(user);
@@ -131,25 +181,6 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 	/* Make sure that worked properly */
 	if (sepol_user_get_roles(handle, user, &roles, &num_roles) < 0)
 		goto err;
-
-	/* Now, see if a user exists */
-	usrdatum = hashtab_search(policydb->p_users.table, cname);
-
-	/* If it does, we will modify it */
-	if (usrdatum) {
-		int value_cp = usrdatum->s.value;
-		user_datum_destroy(usrdatum);
-		user_datum_init(usrdatum);
-		usrdatum->s.value = value_cp;
-
-		/* Otherwise, create a new one */
-	} else {
-		usrdatum = (user_datum_t *)malloc(sizeof(user_datum_t));
-		if (!usrdatum)
-			goto omem;
-		user_datum_init(usrdatum);
-		new = 1;
-	}
 
 	/* For every role */
 	for (i = 0; i < num_roles; i++) {
@@ -164,7 +195,7 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 		/* Set the role and every role it dominates */
 		ebitmap_for_each_positive_bit(&roldatum->dominates, rnode,
 					      bit) {
-			if (ebitmap_set_bit(&(usrdatum->roles.roles), bit, 1))
+			if (ebitmap_set_bit(&new_roles, bit, 1))
 				goto omem;
 		}
 	}
@@ -186,8 +217,13 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 			context_destroy(&context);
 			goto err;
 		}
-		if (mls_level_cpy(&usrdatum->exp_dfltlevel,
-				  &context.range.level[0]) < 0) {
+		if (!user_mls_valid(handle, policydb, &context, cmls_level,
+				    cname)) {
+			context_destroy(&context);
+			goto err;
+		}
+		if (mls_level_cpy(&new_dfltlevel, &context.range.level[0]) <
+		    0) {
 			ERR(handle, "could not copy MLS level %s", cmls_level);
 			context_destroy(&context);
 			goto err;
@@ -197,7 +233,7 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 		/* MLS range */
 		if (cmls_range == NULL) {
 			ERR(handle,
-			    "MLS is enabled, but no MLS"
+			    "MLS is enabled, but no MLS "
 			    "range was defined for user %s",
 			    cname);
 			goto err;
@@ -209,12 +245,34 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 			context_destroy(&context);
 			goto err;
 		}
-		if (mls_range_cpy(&usrdatum->exp_range, &context.range) < 0) {
+		if (!user_mls_valid(handle, policydb, &context, cmls_range,
+				    cname)) {
+			context_destroy(&context);
+			goto err;
+		}
+		if (mls_range_cpy(&new_range, &context.range) < 0) {
 			ERR(handle, "could not copy MLS range %s", cmls_range);
 			context_destroy(&context);
 			goto err;
 		}
 		context_destroy(&context);
+
+		/*
+		 * expand_module() rejects a base or module policy with a
+		 * user whose default level is outside its range, so refuse
+		 * it here. A kernel policy has always accepted it.
+		 */
+		if (policydb->policy_type != POLICY_KERN &&
+		    !mls_level_between(&new_dfltlevel, &new_range.level[0],
+				       &new_range.level[1])) {
+			ERR(handle,
+			    "MLS default level %s is not within the range %s "
+			    "for user %s",
+			    cmls_level, cmls_range, cname);
+			goto err;
+		}
+
+		have_mls = 1;
 	} else if (cmls_level != NULL || cmls_range != NULL) {
 		ERR(handle,
 		    "MLS is disabled, but MLS level/range "
@@ -223,9 +281,96 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 		goto err;
 	}
 
+	/*
+	 * A modified user keeps its bounds, so on a kernel policy refuse roles
+	 * that the bounding user does not have: the kernel rejects a policy
+	 * whose user bounds are violated. A base or module policy checks
+	 * bounds when it is expanded.
+	 */
+	if (policydb->policy_type == POLICY_KERN) {
+		const user_datum_t *cur =
+			hashtab_search(policydb->p_users.table, cname);
+
+		if (cur && cur->bounds) {
+			const user_datum_t *upper =
+				policydb->user_val_to_struct[cur->bounds - 1];
+
+			if (upper && !ebitmap_contains(&upper->roles.roles,
+						       &new_roles)) {
+				ERR(handle,
+				    "roles of user %s exceed those of its "
+				    "bounding user %s",
+				    cname,
+				    policydb->p_user_val_to_name[cur->bounds -
+								 1]);
+				goto err;
+			}
+		}
+	}
+
+	/*
+	 * Pre-compute the expanded role cache from the validated,
+	 * already-fully-expanded new_roles bitmap (flags=0, so this is
+	 * just an OOM-checked deep copy -- see role_set_expand()). Doing
+	 * this before touching the live user_datum means a failure here
+	 * (the only way role_set_expand can fail with flags=0 and no
+	 * rolemap) never leaves an existing, previously-valid user with
+	 * its roles/MLS replaced but its cache blanked.
+	 */
+	{
+		role_set_t tmp_role_set = { .roles = new_roles, .flags = 0 };
+		if (role_set_expand(&tmp_role_set, &new_cache, policydb, NULL,
+				    NULL)) {
+			ERR(handle, "unable to expand role set for user %s",
+			    cname);
+			goto omem;
+		}
+	}
+
+	/*
+	 * All names and MLS strings are validated; only now do we look up
+	 * (and possibly destroy/reinitialize) the target user_datum.
+	 */
+	usrdatum = hashtab_search(policydb->p_users.table, cname);
+
+	/* If it does, we will modify it */
+	if (usrdatum) {
+		uint32_t value_cp = usrdatum->s.value;
+		uint32_t bounds_cp = usrdatum->bounds;
+		user_datum_destroy(usrdatum);
+		user_datum_init(usrdatum);
+		usrdatum->s.value = value_cp;
+		usrdatum->bounds = bounds_cp;
+
+		/* Otherwise, create a new one */
+	} else {
+		usrdatum = (user_datum_t *)malloc(sizeof(user_datum_t));
+		if (!usrdatum)
+			goto omem;
+		user_datum_init(usrdatum);
+		new = 1;
+	}
+
+	/* Transfer ownership of the validated roles/MLS/cache data to usrdatum */
+	usrdatum->roles.roles = new_roles;
+	ebitmap_init(&new_roles);
+	usrdatum->cache = new_cache;
+	ebitmap_init(&new_cache);
+	if (have_mls) {
+		usrdatum->exp_dfltlevel = new_dfltlevel;
+		usrdatum->exp_range = new_range;
+		mls_level_init(&new_dfltlevel);
+		mls_range_init(&new_range);
+	}
+
 	/* If there are no errors, and this is a new user, add the user to policy */
 	if (new) {
 		void *tmp_ptr;
+
+		if (policydb->p_users.nprim == UINT32_MAX) {
+			ERR(handle, "too many users");
+			goto err;
+		}
 
 		/* Ensure reverse lookup array has enough space */
 		tmp_ptr = reallocarray(policydb->user_val_to_struct,
@@ -250,22 +395,19 @@ int sepol_user_modify(sepol_handle_t *handle, sepol_policydb_t *p,
 			goto omem;
 
 		/* Store user */
-		usrdatum->s.value = ++policydb->p_users.nprim;
+		usrdatum->s.value = policydb->p_users.nprim + 1;
 		if (hashtab_insert(policydb->p_users.table, name,
 				   (hashtab_datum_t)usrdatum) < 0)
 			goto omem;
+		policydb->p_users.nprim++;
 
 		/* Set up reverse entry */
 		policydb->p_user_val_to_name[usrdatum->s.value - 1] = name;
 		policydb->user_val_to_struct[usrdatum->s.value - 1] = usrdatum;
 		name = NULL;
 
-		/* Expand roles */
-		if (role_set_expand(&usrdatum->roles, &usrdatum->cache,
-				    policydb, NULL, NULL)) {
-			ERR(handle, "unable to expand role set");
-			goto err;
-		}
+		/* policydb now owns usrdatum; prevent error path from freeing */
+		new = 0;
 	}
 
 	free(roles);
@@ -275,12 +417,16 @@ omem:
 	ERR(handle, "out of memory");
 
 err:
-	ERR(handle, "could not load %s into policy", name);
+	ERR(handle, "could not load %s into policy", cname);
 
 	free(name);
 	free(roles);
+	ebitmap_destroy(&new_roles);
+	ebitmap_destroy(&new_cache);
+	mls_level_destroy(&new_dfltlevel);
+	mls_range_destroy(&new_range);
 	if (new && usrdatum) {
-		role_set_destroy(&usrdatum->roles);
+		user_datum_destroy(usrdatum);
 		free(usrdatum);
 	}
 	return STATUS_ERR;

@@ -23,5 +23,10 @@
 #define __TEST_EXPANDER_USER_H__
 
 void test_expander_user_mapping(void);
+void test_user_modify_failure_keeps_user(void);
+void test_user_modify_updates_role_cache(void);
+void test_user_modify_category_not_in_level(void);
+void test_user_modify_level_outside_range(void);
+void test_user_modify_keeps_bounds(void);
 
 #endif
