@@ -283,6 +283,53 @@ next:
 	}
 }
 
+/*
+ * mls_to_string() refuses a level the policy does not define, rather than
+ * indexing the name arrays out of bounds.
+ */
+static void test_mls_cats_undefined_level(void)
+{
+	context_struct_t ctx;
+	char *str = NULL;
+
+	if (!mls)
+		return;
+
+	/* A sensitivity past the last one. */
+	context_init(&ctx);
+	ctx.range.level[0].sens = cats_policy.p_levels.nprim + 1;
+	ctx.range.level[1].sens = 1;
+	CU_ASSERT_NOT_EQUAL(mls_to_string(NULL, &cats_policy, &ctx, &str), 0);
+	CU_ASSERT_PTR_NULL(str);
+	context_destroy(&ctx);
+
+	/* No sensitivity at all, as for a user without a level. */
+	context_init(&ctx);
+	CU_ASSERT_NOT_EQUAL(mls_to_string(NULL, &cats_policy, &ctx, &str), 0);
+	context_destroy(&ctx);
+
+	/* A category past the last one. */
+	context_init(&ctx);
+	ctx.range.level[0].sens = 1;
+	ctx.range.level[1].sens = 1;
+	CU_ASSERT_EQUAL(ebitmap_set_bit(&ctx.range.level[1].cat,
+					cats_policy.p_cats.nprim, 1),
+			0);
+	CU_ASSERT_NOT_EQUAL(mls_to_string(NULL, &cats_policy, &ctx, &str), 0);
+	context_destroy(&ctx);
+
+	/* A defined one still works. */
+	context_init(&ctx);
+	ctx.range.level[0].sens = 1;
+	ctx.range.level[1].sens = 1;
+	CU_ASSERT_EQUAL(ebitmap_set_bit(&ctx.range.level[1].cat, 130, 1), 0);
+	CU_ASSERT_EQUAL(mls_to_string(NULL, &cats_policy, &ctx, &str), 0);
+	if (str)
+		CU_ASSERT_STRING_EQUAL(str, "s0-s0:c130");
+	free(str);
+	context_destroy(&ctx);
+}
+
 int mls_cats_add_tests(CU_pSuite suite)
 {
 	if (CU_add_test(suite, "mls_cats_to_string", test_mls_cats_to_string) ==
@@ -293,6 +340,9 @@ int mls_cats_add_tests(CU_pSuite suite)
 		return CU_get_error();
 	if (CU_add_test(suite, "mls_cats_random_round_trip",
 			test_mls_cats_random_round_trip) == NULL)
+		return CU_get_error();
+	if (CU_add_test(suite, "mls_cats_undefined_level",
+			test_mls_cats_undefined_level) == NULL)
 		return CU_get_error();
 	return 0;
 }

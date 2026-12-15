@@ -33,5 +33,6 @@ void test_user_modify_add_is_all_or_nothing(void);
 void test_user_modify_category_gap(void);
 void test_user_modify_declares_user(void);
 void test_user_modify_module(void);
+void test_user_required_only(void);
 
 #endif

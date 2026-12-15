@@ -36,7 +36,16 @@ extern int sepol_user_exists(sepol_handle_t *handle,
 			     const sepol_policydb_t *policydb,
 			     const sepol_user_key_t *key, int *response);
 
-/* Query a user - returns the user or NULL if not found */
+/*
+ * Query a user - returns the user or NULL if not found.
+ *
+ * On an MLS base or module policydb the MLS level and range of the
+ * returned record can be missing (NULL): a user that a base policy only
+ * requires has none, and for a user declared in a module they are only
+ * available in semantic form. The same applies to sepol_user_iterate().
+ * Such a record cannot be passed back to sepol_user_modify() unless the
+ * level and range are set first.
+ */
 extern int sepol_user_query(sepol_handle_t *handle, const sepol_policydb_t *p,
 			    const sepol_user_key_t *key,
 			    sepol_user_t **response);

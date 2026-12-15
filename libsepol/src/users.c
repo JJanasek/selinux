@@ -43,8 +43,15 @@ static int user_to_record(sepol_handle_t *handle, const policydb_t *policydb,
 			goto err;
 	}
 
-	/* Extract MLS info */
-	if (policydb->mls) {
+	/*
+	 * Extract MLS info. Only the expanded level and range are reported.
+	 * A user that a base policy only requires, without declaring it,
+	 * has none, and the level and range of a user declared in a module
+	 * are only available in semantic form. Such a user is returned
+	 * without MLS fields.
+	 */
+	if (policydb->mls && !(policydb->policy_type != POLICY_KERN &&
+			       usrdatum->exp_dfltlevel.sens == 0)) {
 		context_struct_t context;
 		char *str;
 

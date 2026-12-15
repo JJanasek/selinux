@@ -679,3 +679,62 @@ void test_user_modify_module(void)
 	}
 	policydb_destroy(&mod.p);
 }
+
+struct users_seen {
+	int total, required_ok, declared_ok;
+};
+
+static int count_user(const sepol_user_t *user, void *arg)
+{
+	struct users_seen *seen = arg;
+	const char *name = sepol_user_get_name(user);
+
+	seen->total++;
+	if (!strcmp(name, "wanted_u") && !sepol_user_get_mlslevel(user) &&
+	    !sepol_user_get_mlsrange(user))
+		seen->required_ok = 1;
+	if (!strcmp(name, "USER1") &&
+	    (!mls || (sepol_user_get_mlslevel(user) &&
+		      !strcmp(sepol_user_get_mlslevel(user), "s0"))))
+		seen->declared_ok = 1;
+	return 0;
+}
+
+static void check_required_user(sepol_policydb_t *p)
+{
+	struct users_seen seen = { 0, 0, 0 };
+	sepol_user_t *wanted = NULL;
+
+	CU_ASSERT_EQUAL(sepol_user_iterate(NULL, p, count_user, &seen), 0);
+	CU_ASSERT_EQUAL(seen.total, 2);
+	CU_ASSERT_TRUE(seen.required_ok);
+	CU_ASSERT_TRUE(seen.declared_ok);
+
+	wanted = query_user(p, "wanted_u");
+	CU_ASSERT_PTR_NOT_NULL(wanted);
+	if (wanted)
+		CU_ASSERT_PTR_NULL(sepol_user_get_mlslevel(wanted));
+	sepol_user_free(wanted);
+}
+
+/*
+ * A user that a base policy only requires has no MLS level or range. It
+ * is returned without them, both from the base as parsed and after the
+ * base has been written and read back.
+ */
+void test_user_required_only(void)
+{
+	sepol_policydb_t spdb, *back = NULL;
+
+	memset(&spdb, 0, sizeof(spdb));
+	CU_ASSERT_EQUAL_FATAL(test_load_policy(&spdb.p, POLICY_BASE, mls,
+					       "test-expander",
+					       "user-required.conf"),
+			      0);
+	check_required_user(&spdb);
+	CU_ASSERT_EQUAL(image_round_trip(&spdb, &back), 0);
+	if (back)
+		check_required_user(back);
+	sepol_policydb_free(back);
+	policydb_destroy(&spdb.p);
+}
