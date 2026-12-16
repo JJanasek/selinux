@@ -88,6 +88,33 @@ int context_to_string(sepol_handle_t *handle, const policydb_t *policydb,
 	size_t scontext_len = 0;
 	char *ptr;
 
+	/* Some callers in services.c print and free *result on failure. */
+	*result = NULL;
+
+	if (policydb_sym_unindexed(policydb, SYM_USERS) ||
+	    policydb_sym_unindexed(policydb, SYM_ROLES) ||
+	    policydb_sym_unindexed(policydb, SYM_TYPES)) {
+		ERR(handle, "policy symbol name indexes are not built");
+		return STATUS_ERR;
+	}
+
+	if (!context->user || context->user > policydb->p_users.nprim ||
+	    !context->role || context->role > policydb->p_roles.nprim ||
+	    !context->type || context->type > policydb->p_types.nprim ||
+	    !policydb->p_user_val_to_name[context->user - 1] ||
+	    !policydb->p_role_val_to_name[context->role - 1] ||
+	    !policydb->p_type_val_to_name[context->type - 1]) {
+		ERR(handle, "invalid context values u:%u r:%u t:%u",
+		    context->user, context->role, context->type);
+		return STATUS_ERR;
+	}
+
+	if (policydb->mls && !mls_context_in_policy(policydb, context)) {
+		ERR(handle,
+		    "MLS level or categories are not defined in this policy");
+		return STATUS_ERR;
+	}
+
 	/* Compute the size of the context. */
 	scontext_len +=
 		strlen(policydb->p_user_val_to_name[context->user - 1]) + 1;
@@ -233,6 +260,24 @@ int context_to_record(sepol_handle_t *handle, const policydb_t *policydb,
 {
 	sepol_context_t *tmp_record = NULL;
 	char *mls = NULL;
+
+	if (policydb_sym_unindexed(policydb, SYM_USERS) ||
+	    policydb_sym_unindexed(policydb, SYM_ROLES) ||
+	    policydb_sym_unindexed(policydb, SYM_TYPES)) {
+		ERR(handle, "policy symbol name indexes are not built");
+		goto err;
+	}
+
+	if (context->user < 1 || context->user > policydb->p_users.nprim ||
+	    context->role < 1 || context->role > policydb->p_roles.nprim ||
+	    context->type < 1 || context->type > policydb->p_types.nprim ||
+	    !policydb->p_user_val_to_name[context->user - 1] ||
+	    !policydb->p_role_val_to_name[context->role - 1] ||
+	    !policydb->p_type_val_to_name[context->type - 1]) {
+		ERR(handle, "invalid context values u:%u r:%u t:%u",
+		    context->user, context->role, context->type);
+		goto err;
+	}
 
 	if (sepol_context_create(handle, &tmp_record) < 0)
 		goto err;

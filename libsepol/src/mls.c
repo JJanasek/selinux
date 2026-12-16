@@ -51,23 +51,21 @@ static int mls_level_in_policy(const policydb_t *policydb,
 	unsigned int bit;
 
 	if (!policydb->p_sens_val_to_name || level->sens < 1 ||
-	    level->sens > policydb->p_levels.nprim)
+	    level->sens > policydb->p_levels.nprim ||
+	    !policydb->p_sens_val_to_name[level->sens - 1])
 		return 0;
 
 	ebitmap_for_each_positive_bit(&level->cat, node, bit) {
 		if (!policydb->p_cat_val_to_name ||
-		    bit >= policydb->p_cats.nprim)
+		    bit >= policydb->p_cats.nprim ||
+		    !policydb->p_cat_val_to_name[bit])
 			return 0;
 	}
 	return 1;
 }
 
-/*
- * True if both levels of the context name a sensitivity and categories that
- * the policydb defines. mls_to_string() checks this before formatting.
- */
-static int mls_context_in_policy(const policydb_t *policydb,
-				 const context_struct_t *context)
+int mls_context_in_policy(const policydb_t *policydb,
+			  const context_struct_t *context)
 {
 	return mls_level_in_policy(policydb, &context->range.level[0]) &&
 	       mls_level_in_policy(policydb, &context->range.level[1]);

@@ -112,6 +112,43 @@ extern size_t put_entry(const void *ptr, size_t size, size_t n,
 			struct policy_file *fp);
 extern int str_read(char **strp, struct policy_file *fp, size_t len);
 
+/*
+ * Unindexed policydbs
+ * ===================
+ * The reverse-lookup arrays (sym_val_to_name[] and the *_val_to_struct
+ * arrays) are built by policydb_index_classes() and
+ * policydb_index_others(), from policydb_read() and expand_module(). A
+ * policydb from sepol_policydb_create() has none of them although
+ * policydb_init() already declared object_r, sepol_user_modify() builds
+ * only the user ones, and a failed read can leave some missing. Checking
+ * a value against nprim is not enough to make indexing them safe.
+ *
+ * policydb_sym_unindexed() tells whether the arrays of a symbol kind are
+ * missing; it checks every array of the kind. Code that needs another
+ * kind's names (a user's roles) checks that kind where it uses it.
+ */
+static inline int policydb_sym_unindexed(const policydb_t *p, unsigned int sym)
+{
+	if (!p->symtab[sym].nprim)
+		return 0;
+	if (!p->sym_val_to_name[sym])
+		return 1;
+	switch (sym) {
+	case SYM_CLASSES:
+		return !p->class_val_to_struct;
+	case SYM_ROLES:
+		return !p->role_val_to_struct;
+	case SYM_TYPES:
+		return !p->type_val_to_struct;
+	case SYM_USERS:
+		return !p->user_val_to_struct;
+	case SYM_BOOLS:
+		return !p->bool_val_to_struct;
+	default:
+		return 0;
+	}
+}
+
 #ifndef HAVE_REALLOCARRAY
 static inline void *reallocarray(void *ptr, size_t nmemb, size_t size)
 {

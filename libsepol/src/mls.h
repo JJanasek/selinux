@@ -31,6 +31,15 @@
 extern int mls_from_string(sepol_handle_t *handle, const policydb_t *policydb,
 			   const char *str, context_struct_t *mls);
 
+/*
+ * True if both levels of the context name a sensitivity and categories that
+ * the policydb defines. mls_compute_context_len() and mls_sid_to_context()
+ * index the name arrays unchecked, so a caller that cannot trust the context
+ * checks this first; mls_to_string() and context_to_string() do.
+ */
+extern int mls_context_in_policy(const policydb_t *policydb,
+				 const context_struct_t *context);
+
 extern int mls_to_string(sepol_handle_t *handle, const policydb_t *policydb,
 			 const context_struct_t *mls, char **str);
 
