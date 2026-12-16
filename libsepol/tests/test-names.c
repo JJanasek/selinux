@@ -238,6 +238,39 @@ static void test_names_unused_values(void)
 	CU_ASSERT_EQUAL(count, 2);
 }
 
+/* sepol_av_to_string() rejects a class the policy does not have. */
+static void test_names_av_to_string(void)
+{
+	policydb_t *p = &kern->p;
+	char *s;
+
+	CU_ASSERT_PTR_NULL(sepol_av_to_string(p, 0, 1));
+	CU_ASSERT_PTR_NULL(sepol_av_to_string(p, p->p_classes.nprim + 1, 1));
+
+	/* A class value that no class uses. */
+	{
+		class_datum_t *saved = p->class_val_to_struct[0];
+
+		p->class_val_to_struct[0] = NULL;
+		CU_ASSERT_PTR_NULL(sepol_av_to_string(p, 1, 1));
+		p->class_val_to_struct[0] = saved;
+	}
+
+	/* A policydb whose class index is not built. */
+	{
+		class_datum_t **saved = p->class_val_to_struct;
+
+		p->class_val_to_struct = NULL;
+		CU_ASSERT_PTR_NULL(sepol_av_to_string(p, 1, 1));
+		p->class_val_to_struct = saved;
+	}
+	s = sepol_av_to_string(p, 1, 1);
+	CU_ASSERT_PTR_NOT_NULL(s);
+	if (s)
+		CU_ASSERT_STRING_EQUAL(s, " PERM1");
+	free(s);
+}
+
 int names_add_tests(CU_pSuite suite)
 {
 	if (CU_add_test(suite, "names_context", test_names_context) == NULL)
@@ -246,6 +279,9 @@ int names_add_tests(CU_pSuite suite)
 		return CU_get_error();
 	if (CU_add_test(suite, "names_unused_values",
 			test_names_unused_values) == NULL)
+		return CU_get_error();
+	if (CU_add_test(suite, "names_av_to_string", test_names_av_to_string) ==
+	    NULL)
 		return CU_get_error();
 	return 0;
 }

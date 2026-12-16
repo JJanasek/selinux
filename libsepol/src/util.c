@@ -87,13 +87,27 @@ char *sepol_av_to_string(const policydb_t *policydbp,
 			 sepol_access_vector_t av)
 {
 	struct val_to_name v;
-	const class_datum_t *cladatum =
-		policydbp->class_val_to_struct[tclass - 1];
+	const class_datum_t *cladatum;
 	uint32_t i;
 	int rc;
 	char *buffer = NULL, *p;
 	int len;
 	size_t remaining, size = 64;
+
+	if (!policydbp || tclass < 1 || tclass > policydbp->p_classes.nprim)
+		return NULL;
+	/*
+	 * nprim is set as soon as the classes block has been read, but
+	 * class_val_to_struct is not built until policydb_index_classes()
+	 * runs much later in policydb_read() - and a read that fails in
+	 * between returns without clearing nprim. Passing the bounds check
+	 * above therefore does not imply the reverse-lookup array exists.
+	 */
+	if (policydb_sym_unindexed(policydbp, SYM_CLASSES))
+		return NULL;
+	cladatum = policydbp->class_val_to_struct[tclass - 1];
+	if (!cladatum)
+		return NULL;
 
 retry:
 	if (__builtin_mul_overflow(size, 2, &size))
