@@ -80,6 +80,16 @@ static int node_cb(const sepol_node_t *node, void *arg)
 	return count_cb(node, arg);
 }
 
+static int user_cb(const sepol_user_t *user, void *arg)
+{
+	return count_cb(user, arg);
+}
+
+static int bool_cb(const sepol_bool_t *boolean, void *arg)
+{
+	return count_cb(boolean, arg);
+}
+
 /* The port and interface records fail if a name in their context is gone. */
 static void test_names_context(void)
 {
@@ -138,9 +148,51 @@ static void test_names_context(void)
 	CU_ASSERT_EQUAL(cnt, 1);
 }
 
+/* User and boolean records fail if their name, or a role's, is gone. */
+static void test_names_records(void)
+{
+	policydb_t *p = &kern->p;
+	user_datum_t *u = hashtab_search(p->p_users.table, "USER1");
+	role_datum_t *r = hashtab_search(p->p_roles.table, "ROLE1");
+	cond_bool_datum_t *b = hashtab_search(p->p_bools.table, "BOOL1");
+	char *saved;
+	unsigned int cnt;
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(u);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(r);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(b);
+
+	saved = p->p_user_val_to_name[u->s.value - 1];
+	p->p_user_val_to_name[u->s.value - 1] = NULL;
+	cnt = 0;
+	CU_ASSERT(sepol_user_iterate(handle, kern, user_cb, &cnt) < 0);
+	p->p_user_val_to_name[u->s.value - 1] = saved;
+
+	saved = p->p_role_val_to_name[r->s.value - 1];
+	p->p_role_val_to_name[r->s.value - 1] = NULL;
+	cnt = 0;
+	CU_ASSERT(sepol_user_iterate(handle, kern, user_cb, &cnt) < 0);
+	p->p_role_val_to_name[r->s.value - 1] = saved;
+
+	saved = p->p_bool_val_to_name[b->s.value - 1];
+	p->p_bool_val_to_name[b->s.value - 1] = NULL;
+	cnt = 0;
+	CU_ASSERT(sepol_bool_iterate(handle, kern, bool_cb, &cnt) < 0);
+	p->p_bool_val_to_name[b->s.value - 1] = saved;
+
+	cnt = 0;
+	CU_ASSERT_EQUAL(sepol_user_iterate(handle, kern, user_cb, &cnt), 0);
+	CU_ASSERT_EQUAL(cnt, 2);
+	cnt = 0;
+	CU_ASSERT_EQUAL(sepol_bool_iterate(handle, kern, bool_cb, &cnt), 0);
+	CU_ASSERT_EQUAL(cnt, 2);
+}
+
 int names_add_tests(CU_pSuite suite)
 {
 	if (CU_add_test(suite, "names_context", test_names_context) == NULL)
+		return CU_get_error();
+	if (CU_add_test(suite, "names_records", test_names_records) == NULL)
 		return CU_get_error();
 	return 0;
 }

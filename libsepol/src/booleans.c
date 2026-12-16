@@ -52,11 +52,24 @@ err:
 static int bool_to_record(sepol_handle_t *handle, const policydb_t *policydb,
 			  int bool_idx, sepol_bool_t **record)
 {
-	const char *name = policydb->p_bool_val_to_name[bool_idx];
-	cond_bool_datum_t *booldatum = policydb->bool_val_to_struct[bool_idx];
-	int value = booldatum->state;
-
+	const char *name = NULL;
+	cond_bool_datum_t *booldatum;
+	int value;
 	sepol_bool_t *tmp_record = NULL;
+
+	if ((unsigned)bool_idx >= policydb->p_bools.nprim)
+		goto err;
+
+	if (policydb_sym_unindexed(policydb, SYM_BOOLS)) {
+		ERR(handle, "policy boolean indexes are not built");
+		goto err;
+	}
+
+	name = policydb->p_bool_val_to_name[bool_idx];
+	booldatum = policydb->bool_val_to_struct[bool_idx];
+	if (!name || !booldatum)
+		goto err;
+	value = booldatum->state;
 
 	if (sepol_bool_create(handle, &tmp_record) < 0)
 		goto err;
@@ -70,8 +83,10 @@ static int bool_to_record(sepol_handle_t *handle, const policydb_t *policydb,
 	return STATUS_SUCCESS;
 
 err:
-	ERR(handle, "could not convert boolean %s to record", name);
+	ERR(handle, "could not convert boolean %s to record",
+	    name ? name : "(unknown)");
 	sepol_bool_free(tmp_record);
+	*record = NULL;
 	return STATUS_ERR;
 }
 

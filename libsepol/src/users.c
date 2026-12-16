@@ -15,17 +15,33 @@
 #include "mls.h"
 
 static int user_to_record(sepol_handle_t *handle, const policydb_t *policydb,
-			  int user_idx, sepol_user_t **record)
+			  uint32_t user_idx, sepol_user_t **record)
 {
-	const char *name = policydb->p_user_val_to_name[user_idx];
-	user_datum_t *usrdatum = policydb->user_val_to_struct[user_idx];
+	const char *name;
+	user_datum_t *usrdatum;
 	ebitmap_t *roles;
 	ebitmap_node_t *rnode;
 	unsigned bit;
 
 	sepol_user_t *tmp_record = NULL;
 
-	if (!usrdatum)
+	if (user_idx >= policydb->p_users.nprim)
+		goto err;
+
+	/*
+	 * The role names are checked where they are used below: a user
+	 * without roles, added by sepol_user_modify() to a fresh policydb,
+	 * must stay retrievable.
+	 */
+	if (policydb_sym_unindexed(policydb, SYM_USERS)) {
+		ERR(handle, "policy symbol indexes are not built");
+		goto err;
+	}
+
+	name = policydb->p_user_val_to_name[user_idx];
+	usrdatum = policydb->user_val_to_struct[user_idx];
+
+	if (!name || !usrdatum)
 		goto err;
 
 	roles = &(usrdatum->roles.roles);
@@ -38,8 +54,13 @@ static int user_to_record(sepol_handle_t *handle, const policydb_t *policydb,
 
 	/* Extract roles */
 	ebitmap_for_each_positive_bit(roles, rnode, bit) {
+		if (bit >= policydb->p_roles.nprim ||
+		    !policydb->p_role_val_to_name) {
+			ERR(handle, "policy role name index is not built");
+			goto err;
+		}
 		char *role = policydb->p_role_val_to_name[bit];
-		if (sepol_user_add_role(handle, tmp_record, role) < 0)
+		if (!role || sepol_user_add_role(handle, tmp_record, role) < 0)
 			goto err;
 	}
 
@@ -103,7 +124,7 @@ static int user_to_record(sepol_handle_t *handle, const policydb_t *policydb,
 	return STATUS_SUCCESS;
 
 err:
-	/* FIXME: handle error */
+	*record = NULL;
 	sepol_user_free(tmp_record);
 	return STATUS_ERR;
 }
