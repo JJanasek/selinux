@@ -590,7 +590,8 @@ int sepol_user_count(sepol_handle_t *handle __attribute__((unused)),
 		     const sepol_policydb_t *p, unsigned int *response)
 {
 	const policydb_t *policydb = &p->p;
-	*response = policydb->p_users.nprim;
+	/* The users in the table: nprim also counts values no user uses. */
+	*response = policydb->p_users.table->nel;
 
 	return STATUS_SUCCESS;
 }
@@ -634,6 +635,15 @@ int sepol_user_iterate(sepol_handle_t *handle, const sepol_policydb_t *p,
 	/* For each user */
 	for (i = 0; i < nusers; i++) {
 		int status;
+
+		/*
+		 * A value that no user uses is skipped rather than failing
+		 * the whole iteration; policydb_validate() accepts such a
+		 * value.
+		 */
+		if (!policydb_sym_unindexed(policydb, SYM_USERS) &&
+		    !policydb->user_val_to_struct[i])
+			continue;
 
 		if (user_to_record(handle, policydb, i, &user) < 0)
 			goto err;

@@ -188,11 +188,64 @@ static void test_names_records(void)
 	CU_ASSERT_EQUAL(cnt, 2);
 }
 
+/* A value that no user or boolean uses is skipped. */
+static void test_names_unused_values(void)
+{
+	policydb_t *p = &kern->p;
+	user_datum_t *u = hashtab_search(p->p_users.table, "USER2");
+	cond_bool_datum_t *b = hashtab_search(p->p_bools.table, "BOOL2");
+	char *uname, *bname;
+	unsigned int cnt, count;
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(u);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(b);
+
+	/*
+	 * Make the value unused as a policy file read back with a gap has it:
+	 * no table entry, no name and no datum for the value.
+	 */
+	uname = p->p_user_val_to_name[u->s.value - 1];
+	CU_ASSERT_EQUAL_FATAL(
+		hashtab_remove(p->p_users.table, uname, NULL, NULL), 0);
+	p->p_user_val_to_name[u->s.value - 1] = NULL;
+	p->user_val_to_struct[u->s.value - 1] = NULL;
+	cnt = 0;
+	CU_ASSERT_EQUAL(sepol_user_iterate(handle, kern, user_cb, &cnt), 0);
+	CU_ASSERT_EQUAL(cnt, 1);
+	CU_ASSERT_EQUAL(sepol_user_count(handle, kern, &count), 0);
+	CU_ASSERT_EQUAL(count, cnt);
+	p->p_user_val_to_name[u->s.value - 1] = uname;
+	p->user_val_to_struct[u->s.value - 1] = u;
+	CU_ASSERT_EQUAL_FATAL(hashtab_insert(p->p_users.table, uname, u), 0);
+
+	bname = p->p_bool_val_to_name[b->s.value - 1];
+	CU_ASSERT_EQUAL_FATAL(
+		hashtab_remove(p->p_bools.table, bname, NULL, NULL), 0);
+	p->p_bool_val_to_name[b->s.value - 1] = NULL;
+	p->bool_val_to_struct[b->s.value - 1] = NULL;
+	cnt = 0;
+	CU_ASSERT_EQUAL(sepol_bool_iterate(handle, kern, bool_cb, &cnt), 0);
+	CU_ASSERT_EQUAL(cnt, 1);
+	CU_ASSERT_EQUAL(sepol_bool_count(handle, kern, &count), 0);
+	CU_ASSERT_EQUAL(count, cnt);
+	p->p_bool_val_to_name[b->s.value - 1] = bname;
+	p->bool_val_to_struct[b->s.value - 1] = b;
+	CU_ASSERT_EQUAL_FATAL(hashtab_insert(p->p_bools.table, bname, b), 0);
+
+	CU_ASSERT_EQUAL(sepol_user_count(handle, kern, &count), 0);
+	CU_ASSERT_EQUAL(count, 2);
+	CU_ASSERT_EQUAL(sepol_bool_count(handle, kern, &count), 0);
+	CU_ASSERT_EQUAL(count, 2);
+}
+
 int names_add_tests(CU_pSuite suite)
 {
 	if (CU_add_test(suite, "names_context", test_names_context) == NULL)
 		return CU_get_error();
 	if (CU_add_test(suite, "names_records", test_names_records) == NULL)
+		return CU_get_error();
+	if (CU_add_test(suite, "names_unused_values",
+			test_names_unused_values) == NULL)
 		return CU_get_error();
 	return 0;
 }

@@ -116,7 +116,8 @@ int sepol_bool_count(sepol_handle_t *handle __attribute__((unused)),
 		     const sepol_policydb_t *p, unsigned int *response)
 {
 	const policydb_t *policydb = &p->p;
-	*response = policydb->p_bools.nprim;
+	/* The booleans in the table: nprim also counts values no boolean uses. */
+	*response = policydb->p_bools.table->nel;
 
 	return STATUS_SUCCESS;
 }
@@ -193,6 +194,15 @@ int sepol_bool_iterate(sepol_handle_t *handle, const sepol_policydb_t *p,
 	/* For each boolean */
 	for (i = 0; i < nbools; i++) {
 		int status;
+
+		/*
+		 * A value that no boolean uses is skipped rather than failing
+		 * the whole iteration; policydb_validate() accepts such a
+		 * value.
+		 */
+		if (!policydb_sym_unindexed(policydb, SYM_BOOLS) &&
+		    !policydb->bool_val_to_struct[i])
+			continue;
 
 		if (bool_to_record(handle, policydb, i, &boolean) < 0)
 			goto err;
