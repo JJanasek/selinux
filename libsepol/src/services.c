@@ -957,6 +957,10 @@ static int context_struct_compute_av(context_struct_t *scontext,
 		return -EINVAL;
 	}
 	tclass_datum = policydb->class_val_to_struct[tclass - 1];
+	if (!tclass_datum) {
+		ERR(NULL, "unrecognized class %d", tclass);
+		return -EINVAL;
+	}
 
 	/* 
 	 * Initialize the access vectors to the default values.
@@ -1077,6 +1081,10 @@ int sepol_validate_transition_reason_buffer(sepol_security_id_t oldsid,
 		return -EINVAL;
 	}
 	tclass_datum = policydb->class_val_to_struct[tclass - 1];
+	if (!tclass_datum) {
+		ERR(NULL, "unrecognized class %d", tclass);
+		return -EINVAL;
+	}
 
 	ocontext = sepol_sidtab_search(sidtab, oldsid);
 	if (!ocontext) {
@@ -1234,6 +1242,10 @@ int sepol_string_to_av_perm(sepol_security_class_t tclass,
 		return -EINVAL;
 	}
 	tclass_datum = policydb->class_val_to_struct[tclass - 1];
+	if (!tclass_datum) {
+		ERR(NULL, "unrecognized class %d", tclass);
+		return -EINVAL;
+	}
 
 	/* Check for unique perms then the common ones (if any) */
 	perm_datum = (perm_datum_t *)hashtab_search(

@@ -15,11 +15,14 @@
 #include <sepol/debug.h>
 #include <sepol/handle.h>
 #include <sepol/interfaces.h>
+#include <sepol/kernel_to_conf.h>
 #include <sepol/nodes.h>
 #include <sepol/policydb.h>
 #include <sepol/policydb/expand.h>
 #include <sepol/policydb/link.h>
 #include <sepol/policydb/policydb.h>
+#include <sepol/policydb/services.h>
+#include <sepol/policydb/sidtab.h>
 #include <sepol/policydb/util.h>
 #include <sepol/ports.h>
 #include <sepol/users.h>
@@ -271,6 +274,67 @@ static void test_names_av_to_string(void)
 	free(s);
 }
 
+/*
+ * A class value that no class uses, as a policy file with a gap in its class
+ * values reads back: the access and transition checks reject the value and
+ * the policy.conf writer leaves it out.
+ */
+static void test_names_unused_class(void)
+{
+	policydb_t *p = &kern->p;
+	class_datum_t *c = hashtab_search(p->p_classes.table, "CLASS2");
+	const char *ctx = mls ? "USER1:ROLE1:TYPE1:s0" : "USER1:ROLE1:TYPE1";
+	sepol_security_id_t sid;
+	sepol_security_class_t cls;
+	struct sepol_av_decision avd;
+	sepol_access_vector_t av;
+	char *name, *reason = NULL, *conf = NULL;
+	size_t conf_len = 0;
+	sidtab_t sidtab;
+	FILE *f;
+
+	CU_ASSERT_PTR_NOT_NULL_FATAL(c);
+	cls = c->s.value;
+
+	CU_ASSERT_EQUAL_FATAL(sepol_sidtab_init(&sidtab), 0);
+	sepol_set_sidtab(&sidtab);
+	sepol_set_policydb(p);
+	CU_ASSERT_EQUAL_FATAL(sepol_context_to_sid(ctx, strlen(ctx) + 1, &sid),
+			      0);
+	/* While the class is there, the lookups work. */
+	CU_ASSERT_EQUAL(sepol_string_to_av_perm(cls, "PERM1", &av), 0);
+	CU_ASSERT_EQUAL(sepol_compute_av(sid, sid, cls, 1, &avd), 0);
+
+	name = p->p_class_val_to_name[cls - 1];
+	CU_ASSERT_EQUAL_FATAL(
+		hashtab_remove(p->p_classes.table, name, NULL, NULL), 0);
+	p->p_class_val_to_name[cls - 1] = NULL;
+	p->class_val_to_struct[cls - 1] = NULL;
+
+	CU_ASSERT_NOT_EQUAL(sepol_string_to_av_perm(cls, "PERM1", &av), 0);
+	CU_ASSERT_NOT_EQUAL(sepol_compute_av(sid, sid, cls, 1, &avd), 0);
+	CU_ASSERT_NOT_EQUAL(sepol_validate_transition_reason_buffer(
+				    sid, sid, sid, cls, &reason, 0),
+			    0);
+	free(reason);
+
+	f = open_memstream(&conf, &conf_len);
+	CU_ASSERT_PTR_NOT_NULL_FATAL(f);
+	CU_ASSERT_EQUAL(sepol_kernel_policydb_to_conf(f, p), 0);
+	fclose(f);
+	CU_ASSERT_PTR_NOT_NULL(conf);
+	if (conf) {
+		CU_ASSERT_PTR_NULL(strstr(conf, "(null)"));
+		CU_ASSERT_PTR_NOT_NULL(strstr(conf, "class CLASS1\n"));
+	}
+	free(conf);
+
+	p->p_class_val_to_name[cls - 1] = name;
+	p->class_val_to_struct[cls - 1] = c;
+	CU_ASSERT_EQUAL_FATAL(hashtab_insert(p->p_classes.table, name, c), 0);
+	sepol_sidtab_destroy(&sidtab);
+}
+
 int names_add_tests(CU_pSuite suite)
 {
 	if (CU_add_test(suite, "names_context", test_names_context) == NULL)
@@ -281,6 +345,9 @@ int names_add_tests(CU_pSuite suite)
 			test_names_unused_values) == NULL)
 		return CU_get_error();
 	if (CU_add_test(suite, "names_av_to_string", test_names_av_to_string) ==
+	    NULL)
+		return CU_get_error();
+	if (CU_add_test(suite, "names_unused_class", test_names_unused_class) ==
 	    NULL)
 		return CU_get_error();
 	return 0;

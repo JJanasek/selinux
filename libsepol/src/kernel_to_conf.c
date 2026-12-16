@@ -560,6 +560,9 @@ static int write_class_decl_rules_to_conf(FILE *out, struct policydb *pdb)
 
 	for (i = 0; i < pdb->p_classes.nprim; i++) {
 		name = pdb->p_class_val_to_name[i];
+		/* A class value that no class uses. */
+		if (!name)
+			continue;
 		sepol_printf(out, "class %s\n", name);
 	}
 
